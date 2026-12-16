@@ -160,8 +160,9 @@ counts the ones where a single gate stood in the way, and for a lone
 `r_kill=n` shows how far the kill was against the 100 HP overkill buffer
 (`--buffer=N` tries another). It also counts holds that never saw R, heavy
 starter refusals, `r_abort` reasons, fog snipes that held R, and each
-`r_aim_hold` by combo and read; a dr whose R step the aim test held counts
-as a dr without R. Idle starter lines are written at verbosity 3 only, and
+`r_aim_hold` by combo and read. A dr line counts as R only with R ready and
+nothing blocking it, and an `r_aim_hold` with `combo=dr` takes that back.
+Idle starter lines are written at verbosity 3 only, and
 `r_aim_hold` at 2, so run the brain at 3 for a full count.
 
 ## The lobby probe, offline: `check_probe.lua`
