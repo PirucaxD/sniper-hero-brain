@@ -152,12 +152,13 @@ lua5.4 tools/r_gate_report.lua --self-test
 While the combo key is held, the starter and the teamfight tick log the
 gates of the Assassinate decision on every evaluation. For the evaluations
 where R was not picked, the report names the first closed gate in the
-order `starter_tick` reads them, counts the ones where a single gate stood
+order `starter_tick` reads them (from v6.15.289 the last one is `r_block`,
+what on the target stops an R), counts the ones where a single gate stood
 in the way, and for a lone `r_kill=n` shows how far the kill was against
 the 100 HP overkill buffer (`--buffer=N` tries another). It also counts
-holds that never saw R, heavy starter refusals and `r_abort` reasons. Idle
-starter lines are written at verbosity 3 only, so run the brain at 3 for a
-full count.
+holds that never saw R, heavy starter refusals, `r_abort` reasons and fog
+snipes that held R. Idle starter lines are written at verbosity 3 only, so
+run the brain at 3 for a full count.
 
 ## The lobby probe, offline: `check_probe.lua`
 

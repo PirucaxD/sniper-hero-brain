@@ -9,19 +9,24 @@
 -- teamfight tick writes one line with the gates of the R decision:
 --
 --   starter   | decision=fire|idle | archetype=r|dr|chip | ready_r | r_kill
---             | r_safe | r_need | r_range | r_leak | force | eff_hp | r_dmg
+--             | r_safe | r_need | r_range | r_leak | r_block | force
+--             | eff_hp | r_dmg
 --   teamfight | decision=... | archetype=tf_r|dr|tf_q|tf_e|tf_focus
---             | ready_r | r_alone | r_range
+--             | ready_r | r_alone | r_range | r_block
 --
 -- The starter picks R when
 --
 --   (force or (r_kill and r_safe and r_need)) and ready_r
---     and (r_range or force) and not r_leak
+--     and (r_range or force) and not r_leak and r_block == "-"
 --
--- (Sniper.lua, starter_tick), and the `dr` combo carries R too. So for
--- each evaluation where R was not picked, the report names the first gate
--- that failed in that order and also counts the evaluations where one gate
--- alone stood in the way. For r_kill=n with every other gate open, it gives
+-- (Sniper.lua, starter_tick), and the `dr` combo carries R too. From
+-- v6.15.289 one more gate closes the list: r_block names what on the target
+-- stops an R (Linken's, Lotus, magic immunity, the back-off after an abort,
+-- ...) or is "-", and a dr line with a block fires its other steps without
+-- R. Builds before 289 do not log r_block, and the report then skips that
+-- gate. For each evaluation where R was not picked, the report names the
+-- first gate that failed in that order and also counts the evaluations
+-- where one gate alone stood in the way. For r_kill=n with every other gate open, it gives
 -- how far the kill was: eff_hp + buffer - r_dmg, where the buffer is the
 -- brain's 100 HP overkill margin (state.OVERKILL_BUFFER_HP). A miss smaller
 -- than the buffer is an R the buffer alone held back.
@@ -58,19 +63,41 @@ local STARTER_GATES = {
     { key = "r_need",  bad = "n", label = "autos expected to finish first", force_skips = true },
     { key = "r_range", bad = "n", label = "target inside the minimum range", force_skips = true },
     { key = "r_leak",  bad = "y", label = "target will leave cast range during the aim" },
+    -- Logged after the force key has had its say: force skips the soft
+    -- reasons and the back-off, never a dead or invulnerable target.
+    { key = "r_block", open = "-", label = "target blocks R" },
 }
 
+-- The teamfight lines log the kill math as r_alone, without the safety and
+-- leak tests tf_r also runs, so an evaluation can show every gate open.
 local TF_GATES = {
     { key = "ready_r", bad = "n", label = "R not ready" },
-    { key = "r_alone", bad = "n", label = "R alone does not kill, or unsafe or leaking" },
+    { key = "r_alone", bad = "n", label = "R alone does not kill (with the buffer)" },
     { key = "r_range", bad = "n", label = "target inside the minimum range" },
+    { key = "r_block", open = "-", label = "target blocks R" },
 }
+
+-- A gate with `open` is closed by any other value and names it; a key the
+-- line does not carry (an older build) leaves its gate open.
+local function closed_label(kv, g)
+    local v = kv[g.key]
+    if v == nil then return nil end
+    if g.open then
+        if v == g.open then return nil end
+        return g.label .. ": " .. v
+    end
+    if v == g.bad then return g.label end
+    return nil
+end
 
 local function failing(kv, gates)
     local out = {}
     local force = kv.force == "y"
     for _, g in ipairs(gates) do
-        if kv[g.key] == g.bad and not (force and g.force_skips) then out[#out + 1] = g end
+        local label = closed_label(kv, g)
+        if label and not (force and g.force_skips) then
+            out[#out + 1] = { key = g.key, label = label }
+        end
     end
     return out
 end
@@ -87,6 +114,7 @@ local function new_report(buffer)
         tf = { evals = 0, r = 0, no_target = 0, by_arch = {}, first = {}, only = {}, none_failed = 0 },
         heavy = {},
         aborts = {},
+        fog = {},
         holds = {},
     }
 end
@@ -121,7 +149,12 @@ local function add_line(R, line)
         return
     end
     if event == "r_abort" then
-        bump(R.aborts, kv.reason or "?")
+        -- From v6.15.289: forced=y when the force key sent the R.
+        bump(R.aborts, (kv.reason or "?") .. (kv.forced == "y" and " (forced)" or ""))
+        return
+    end
+    if event == "fog_snipe" then
+        if kv.fired == "n" then bump(R.fog, kv.block or "?") end
         return
     end
     if event ~= "starter" and event ~= "teamfight" then return end
@@ -138,6 +171,16 @@ local function add_line(R, line)
     local hold = current_hold(R)
     if hold then hold.evals = hold.evals + 1 end
 
+    -- From v6.15.289 a starter dr fires R only when nothing blocks it.
+    -- Teamfight dr lines carry no r_block, so they still count as R.
+    local blocked = kv.r_block ~= nil and kv.r_block ~= "-"
+    if event == "starter" and arch == "dr" and blocked then
+        local label = "dr fired without R, target blocks R: " .. kv.r_block
+        bump(S.first, label)
+        bump(S.only, label)
+        if hold then bump(hold.first, label) end
+        return
+    end
     local fired = (event == "starter" and (arch == "r" or arch == "dr"))
         or (event == "teamfight" and (arch == "tf_r" or arch == "dr"))
     if fired then
@@ -213,8 +256,9 @@ local function print_report(R)
     local tf_not = tf.evals - tf.r
     print_counts(string.format("  R not picked (%d): first closed gate", tf_not), tf.first, tf_not)
     if tf.none_failed > 0 then
-        print(string.format("    %6d  ready, a kill and in range, yet no tf_r (another candidate or gate)",
+        print(string.format("    %6d  every logged gate open, yet no tf_r (another candidate, or the",
             tf.none_failed))
+        print("            safety or leak test, which these lines do not log)")
     end
     print("")
     local with_r, without, reasons = 0, 0, {}
@@ -235,6 +279,7 @@ local function print_report(R)
     print("")
     print_counts("HEAVY STARTER (tap):", R.heavy, nil)
     print_counts("R ABORTS (r_abort):", R.aborts, nil)
+    print_counts("FOG SNIPE held R (fog_snipe fired=n), by block:", R.fog, nil)
 end
 
 -- Self-test
@@ -264,15 +309,28 @@ local SAMPLE = {
     "[INFO] [Sniper] r_abort | reason=linkens | target=cm",
     "[INFO] [Bex] starter | decision=fire | archetype=r",
     "not a log line",
+    -- v6.15.289 lines: the r_block gate, a dr held back, a forced abort, a
+    -- fog snipe that held R.
+    "[INFO] [Sniper] combo_classify | enemies=1 | mode=starter",
+    "[DEBUG] [Sniper] starter | decision=idle | target=sven | ready_r=y | r_kill=y | r_safe=y"
+        .. " | r_need=y | r_range=y | r_leak=n | r_block=linkens | eff_hp=300 | r_dmg=520",
+    "[INFO] [Sniper] starter | decision=fire | archetype=dr | target=sven | ready_r=y | r_kill=n"
+        .. " | r_safe=y | r_need=y | r_range=y | r_leak=n | r_block=backoff | force=n",
+    "[INFO] [Sniper] starter | decision=fire | archetype=dr | target=sven | ready_r=y | r_kill=n"
+        .. " | r_safe=y | r_need=y | r_range=y | r_leak=n | r_block=- | force=n",
+    "[INFO] [Sniper] teamfight | decision=fire | archetype=tf_focus | target=cm | ready_r=y"
+        .. " | r_alone=y | r_range=y | r_block=lotus",
+    "[INFO] [Sniper] r_abort | reason=magic_immune | forced=y | target=sven",
+    "[INFO] [Sniper] fog_snipe | target=sven | fired=n | block=linkens",
 }
 
 local function self_test()
     local R = new_report(100)
     for _, l in ipairs(SAMPLE) do add_line(R, l) end
     local checks = {
-        { "starter evaluations", R.starter.evals, 6 },
+        { "starter evaluations", R.starter.evals, 9 },
         { "starter without a target", R.starter.no_target, 1 },
-        { "starter R picked", R.starter.r, 1 },
+        { "starter R picked", R.starter.r, 2 },
         { "first gate: not a kill", R.starter.first["R alone does not kill (with the buffer)"], 2 },
         { "first gate: not ready", R.starter.first["R not ready (cooldown, mana or level)"], 1 },
         { "first gate: unsafe", R.starter.first["unsafe: magic immune, or an escape item ready"], 1 },
@@ -280,15 +338,22 @@ local function self_test()
           R.starter.first["target will leave cast range during the aim"], 1 },
         { "kill alone: inside the buffer", R.starter.shortfall["51 to 100"], 1 },
         { "kill alone: far", R.starter.shortfall["201 to 400"], 1 },
-        { "teamfight evaluations", R.tf.evals, 2 },
+        { "teamfight evaluations", R.tf.evals, 3 },
         { "teamfight R picked", R.tf.r, 1 },
-        { "teamfight first gate", R.tf.first["R alone does not kill, or unsafe or leaking"], 1 },
-        { "holds", #R.holds, 3 },
+        { "teamfight first gate", R.tf.first["R alone does not kill (with the buffer)"], 1 },
+        { "teamfight blocked target", R.tf.first["target blocks R: lotus"], 1 },
+        { "r_block closes the last starter gate", R.starter.first["target blocks R: linkens"], 1 },
+        { "r_block alone", R.starter.only["target blocks R: linkens"], 1 },
+        { "a blocked dr is not R", R.starter.first["dr fired without R, target blocks R: backoff"], 1 },
+        { "holds", #R.holds, 4 },
         { "hold 1 saw R", R.holds[1].r, true },
         { "hold 2 did not", R.holds[2].r, false },
+        { "hold 4 saw R through the open dr", R.holds[4].r, true },
         { "heavy starter refusal", R.heavy["refuse: out_of_range"], 1 },
         { "aborts", R.aborts.linkens, 1 },
-        { "other heroes ignored", R.sniper, 14 },
+        { "forced abort", R.aborts["magic_immune (forced)"], 1 },
+        { "fog snipe held", R.fog.linkens, 1 },
+        { "other heroes ignored", R.sniper, 21 },
     }
     local fails = 0
     for _, c in ipairs(checks) do

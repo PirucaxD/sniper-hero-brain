@@ -346,11 +346,19 @@ only the tapped R refuses it; up to v6.15.284 both are refused.
 
     q13_linkens = {
         setup = [[
-1v1 against a bot with Linken's Sphere. Hold the combo key for 10 s.
+1v1 against a bot with Linken's Sphere. Hold the combo key for 10 s, then tap
+it once. Up to v6.15.288 the brain starts R into the ready Linken's and
+aborts, over and over. From v6.15.289 no gate starts it: the starter lines
+carry r_block=linkens and the tap logs heavy_starter reason=linkens.
 ]],
         asserts = {
-            { kind = "has_event", event = "probe_r_cast", kv = { "ev=start" }, min_count = 2, show = 4 },
+            { kind = "has_any", events = { { event = "probe_r_cast", kv = { "ev=start" } },
+                                           { event = "starter", kv = { "r_block=linkens" } },
+                                           { event = "heavy_starter", kv = { "reason=linkens" } } }, show = 2 },
+            { kind = "count", event = "probe_r_cast", kv = { "ev=start" }, show = 4 },
             { kind = "count", event = "r_abort", kv = { "reason=linkens" }, show = 3 },
+            { kind = "count", event = "starter", kv = { "r_block=linkens" }, show = 2 },
+            { kind = "count", event = "heavy_starter", kv = { "reason=linkens" }, show = 2 },
         },
     },
 
