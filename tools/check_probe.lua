@@ -583,7 +583,7 @@ expect(l, "R: aim ends past 3,000 and fires", "probe_r_cast", "ev=end", "n=1", "
 
 -- His other projectiles: the grenade's speed, whichever way it flies (v7 playbook)
 
-local GRENADE = new_ability("sniper_concussive_grenade", { level = 4 })
+local GRENADE = new_ability("sniper_concussive_grenade", { level = 1 })
 local ETHEREAL = new_ability("item_ethereal_blade", { cd = 0 })
 since_mark()
 -- The grenade is a point cast: no target, only the spot it flies to.

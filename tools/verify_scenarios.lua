@@ -383,8 +383,9 @@ Hit & Run and Orb Walker on, five times with both off.
 
     q16_rooted_push = {
         setup = [[
-Get rooted. Cast the grenade at his own feet, then Force Staff on himself.
-Read moved= of each probe_cast line.
+Sniper with Aghanim's Shard (it gives the grenade). Get rooted. Cast the
+grenade at his own feet, then Force Staff on himself. Read moved= of each
+probe_cast line.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_cast", kv = { "rooted=y" }, show = 4 },
@@ -503,7 +504,7 @@ at its normal 40% chance, three in a row would happen about one time in 16.
 
     mask_of_madness = {
         setup = [[
-Own Mask of Madness and press it, then try the grenade while Berserk runs:
+Own Mask of Madness and press it, then try Shrapnel while Berserk runs:
 fired=n with silenced in st= confirms the silence the item text promises.
 Then look in the framework's item settings for a Mask entry that can be
 switched off: a look, no log line.
@@ -519,8 +520,9 @@ switched off: a look, no log line.
 
     grenade_speed = {
         setup = [[
-Cast the grenade at a spot in range, a few times. Whether it flies to the
-spot or as a line, its line gives spd=, and d= how far it went.
+Aghanim's Shard gives the grenade. Cast it at a spot in range, a few times.
+Whether it flies to the spot or as a line, its line gives spd=, and d= how
+far it went.
 ]],
         asserts = {
             { kind = "has_any", events = { { event = "probe_proj_me", kv = { "grenade" } },
