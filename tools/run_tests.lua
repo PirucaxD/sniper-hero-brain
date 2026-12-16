@@ -9971,6 +9971,239 @@ describe("lib/defense - no item save while the hero cannot use items (ledger L-0
     end)
 end)
 
+-- Sniper/Sniper.lua static checks. Nothing here runs the brain: the file is
+-- compiled (globals lint) or read as text (reload list), never executed. Both
+-- blocks skip when the file is not in the tree, so they can sit in any repo
+-- that shares this runner.
+--
+-- The globals lint. In Lua 5.4 every read or write of a global compiles to a
+-- GETTABUP or SETTABUP on the upvalue named _ENV, so the compiled function is
+-- a complete list of the globals a file touches, with their lines. A local
+-- used above its own `local` line compiles to exactly that kind of read: the
+-- name is not in scope yet, so Lua looks it up as a global and gets nil. The
+-- channel-break grenade of v6.15.277 lost its placement that way (SAVE_FIRE),
+-- and nothing failed loudly. Reading the bytecode needs no external tool;
+-- `luac5.4 -l -l -p Sniper/Sniper.lua` prints the same facts for a look by hand.
+
+-- Every global that a compiled Lua 5.4 function reads or writes, as
+-- { name, write, line }. It walks the string.dump format of ldump.c.
+local function lua54_globals(fn)
+    local s, pos = string.dump(fn), 1
+    local function byte() pos = pos + 1; return s:byte(pos - 1) end
+    -- Sizes are stored 7 bits per byte, high bits first, and the last byte
+    -- has its top bit set (dumpSize in ldump.c).
+    local function size()
+        local x, b = 0, nil
+        repeat b = byte(); x = (x << 7) | (b & 0x7f) until b & 0x80 ~= 0
+        return x
+    end
+    local function str()
+        local n = size()                     -- length + 1, or 0 for "no string"
+        if n == 0 then return nil end
+        pos = pos + n - 1
+        return s:sub(pos - n + 1, pos - 1)
+    end
+
+    assert(s:sub(1, 4) == "\27Lua" and s:byte(5) == 0x54, "not a Lua 5.4 binary chunk")
+    pos = 13                                 -- past signature, version, format, LUAC_DATA
+    local isize, intsize, numsize = byte(), byte(), byte()
+    assert(isize == 4, "unexpected instruction size " .. tostring(isize))
+    local ifmt = (s:byte(pos) == 0x78) and "<I4" or ">I4"   -- LUAC_INT 0x5678 shows the byte order
+    pos = pos + intsize + numsize + 1        -- LUAC_INT, LUAC_NUM, main upvalue count
+
+    local found = {}
+    local function proto()
+        str()                                -- source; nil when it is the parent's
+        local linedefined = size()
+        size()                               -- lastlinedefined
+        pos = pos + 3                        -- numparams, is_vararg, maxstacksize
+        local code = {}
+        for i = 1, size() do code[i] = string.unpack(ifmt, s, pos); pos = pos + 4 end
+        local k = {}
+        for i = 1, size() do
+            local tag = byte()
+            if tag == 3 then pos = pos + intsize           -- integer
+            elseif tag == 19 then pos = pos + numsize      -- float
+            elseif tag == 4 or tag == 20 then k[i] = str() -- short or long string
+            end                                            -- nil, false, true: no payload
+        end
+        local nups = size()                  -- read the count first: `pos + 3 * size()`
+        pos = pos + 3 * nups                 -- would add to the old pos. instack, idx, kind
+        for _ = 1, size() do proto() end     -- nested functions come before the debug info
+        local nli = size()
+        local li0 = pos                      -- lineinfo[0]: signed line deltas, one per pc
+        pos = pos + nli
+        local abs = {}                       -- absolute anchors for long jumps
+        for i = 1, size() do
+            local apc = size()
+            abs[i] = { pc = apc, line = size() }
+        end
+        for _ = 1, size() do str(); size(); size() end     -- locals: name, startpc, endpc
+        local upname = {}
+        for i = 0, size() - 1 do upname[i] = str() end
+
+        local function line_at(pc)           -- luaG_getfuncline, pc counted from 0
+            local basepc, line = -1, linedefined
+            for _, a in ipairs(abs) do
+                if a.pc <= pc then basepc, line = a.pc, a.line else break end
+            end
+            for p = basepc + 1, pc do
+                local d = s:byte(li0 + p)
+                line = line + ((d >= 128) and (d - 256) or d)
+            end
+            return line
+        end
+
+        for pc = 0, #code - 1 do
+            local ins = code[pc + 1]
+            local op = ins & 0x7f
+            if op == 11 or op == 15 then     -- OP_GETTABUP, OP_SETTABUP
+                local a, b, c = (ins >> 7) & 0xff, (ins >> 16) & 0xff, (ins >> 24) & 0xff
+                local up, key = b, k[c + 1]  -- GETTABUP: R[A] := UpValue[B][K[C]]
+                if op == 15 then up, key = a, k[b + 1] end   -- SETTABUP: UpValue[A][K[B]] := RK(C)
+                if upname[up] == "_ENV" and type(key) == "string" then
+                    found[#found + 1] = { name = key, write = (op == 15), line = line_at(pc) }
+                end
+            end
+        end
+    end
+    proto()
+    return found
+end
+
+describe("Sniper/Sniper.lua - globals lint", function()
+    if _VERSION ~= "Lua 5.4" then
+        print("  SKIP  globals lint: it reads Lua 5.4 bytecode and this is " .. _VERSION)
+        return
+    end
+    it("the bytecode reader finds a read, a write and their lines (self-test)", function()
+        -- Without this the lint could read nothing and still pass. The last
+        -- function ends on a <const> upvalue, whose kind byte is not zero, so
+        -- a reader that skips the upvalue list wrongly loses its place there.
+        local fn = assert(load("local a = 1\nb = a + c\nlocal function f() return d end\n"
+            .. "local t <const> = {}\nlocal function h() return e, t end\n"))
+        local got = {}
+        for _, g in ipairs(lua54_globals(fn)) do
+            got[#got + 1] = (g.write and "set " or "get ") .. g.name .. ":" .. g.line
+        end
+        table.sort(got)
+        assert_eq(table.concat(got, ","), "get c:2,get d:3,get e:5,set b:2")
+    end)
+
+    local f = io.open("Sniper/Sniper.lua", "rb")
+    if not f then
+        print("  SKIP  globals lint: Sniper/Sniper.lua not present in this tree")
+        return
+    end
+    f:close()
+    local fn, err = loadfile("Sniper/Sniper.lua")
+    it("Sniper.lua compiles", function()
+        assert_true(fn ~= nil, tostring(err))
+    end)
+    if not fn then return end
+    local used = lua54_globals(fn)
+
+    local LUA = {}   -- the Lua 5.4 standard globals
+    for n in ([[_G _VERSION assert collectgarbage coroutine debug dofile error getmetatable
+        io ipairs load loadfile math next os package pairs pcall print rawequal rawget rawlen
+        rawset require select setmetatable string table tonumber tostring type utf8 warn
+        xpcall]]):gmatch("%S+") do LUA[n] = true end
+    local ENGINE = {}   -- what UCZone provides: its API index (2026-11-06) and Globals.lua
+    for n in ([[Abilities Ability Angle Bottle Camp Camps Chat ChatAPI Chronos Color ConVar
+        Config Courier Couriers CustomEntities DrunkenBrawler Engine Entities Entity Enum Event
+        FogOfWar GC Gc GameLocalizer GameRules GlobalVars GridNav HTTP Http Hero Heroes Humanizer
+        Input Item LinearProjectiles Localizer Log Logger Menu MiniMap Modifier Modifiers NPC NPCs
+        NetChannel Panorama Particle PhysicalItem PhysicalItems Player Players PowerTreads Protobuf
+        Render Renderer Rune Runes Steam SteamAPI StringBuilder TargetProjectiles TempTrees
+        TierToken Tower Towers Tree Trees Utils Vambrace Vec2 Vector VectorCenter Vertex World
+        chronos protobuf]]):gmatch("%S+") do ENGINE[n] = true end
+    -- Globals the file touches today on purpose or through a known bug. The
+    -- list only shrinks: once a fix removes a name, the last test below asks
+    -- for its entry to go as well.
+    local KNOWN = {
+        SAVE_FIRE = "read above its local line, so always nil: the channel-break grenade "
+            .. "falls back to the raw cast",
+        effective_attack_range  = "global on purpose, to spare a main-chunk local",
+        effective_cast_range    = "global on purpose, to spare a main-chunk local",
+        effective_spell_amp_pct = "global on purpose, to spare a main-chunk local",
+    }
+
+    it("writes no global outside the known list", function()
+        local bad = {}
+        for _, g in ipairs(used) do
+            if g.write and not KNOWN[g.name] then bad[#bad + 1] = g.name .. ":" .. g.line end
+        end
+        assert_eq(#bad, 0, "new global written (make it a local or a state field): "
+            .. table.concat(bad, ", "))
+    end)
+    it("reads only Lua and engine globals, or a known one", function()
+        local bad = {}
+        for _, g in ipairs(used) do
+            if not g.write and not (LUA[g.name] or ENGINE[g.name] or KNOWN[g.name]) then
+                bad[#bad + 1] = g.name .. ":" .. g.line
+            end
+        end
+        assert_eq(#bad, 0, "global read that nobody defines (a local used above its "
+            .. "declaration?): " .. table.concat(bad, ", "))
+    end)
+    it("every known entry still occurs (delete the entries a fix has cleared)", function()
+        local seen = {}
+        for _, g in ipairs(used) do seen[g.name] = true end
+        local gone = {}
+        for name in pairs(KNOWN) do
+            if not seen[name] then gone[#gone + 1] = name end
+        end
+        table.sort(gone)
+        assert_eq(#gone, 0, "no longer a global, remove from KNOWN: " .. table.concat(gone, ", "))
+    end)
+end)
+
+describe("Sniper/Sniper.lua - lib reload list", function()
+    -- Since v6.15.281 the file clears package.loaded for its libs before it
+    -- requires them, so a script reload picks up a lib edit. This keeps the
+    -- list honest: a new require that is not on it would quietly keep its
+    -- old copy across a reload.
+    local f = io.open("Sniper/Sniper.lua", "rb")
+    if not f then
+        print("  SKIP  reload list: Sniper/Sniper.lua not present in this tree")
+        return
+    end
+    local src = f:read("a"); f:close()
+    local cleared, clear_line, requires = {}, nil, {}
+    local in_list, n = false, 0
+    for line in src:gmatch("[^\n]*") do
+        n = n + 1
+        local code = line:gsub("%-%-.*$", "")
+        if not clear_line and code:find("^%s*if%s+package%s+and%s+package%.loaded%s+then") then
+            clear_line, in_list = n, true
+        end
+        if in_list then
+            for name in code:gmatch('"(lib%.[%w_]+)"') do cleared[name] = true end
+            if code:find("do%s*$") then in_list = false end
+        end
+        for name in code:gmatch('require%s*%(?%s*["\'](lib%.[%w_]+)["\']') do
+            requires[#requires + 1] = { name = name, line = n }
+        end
+    end
+    it("clears every required lib before the first require, except lib.signal", function()
+        assert_true(clear_line ~= nil, "no package.loaded block found")
+        assert_true(#requires > 0, "no require found: the text scan is broken")
+        local missing = {}
+        for _, r in ipairs(requires) do
+            assert_true(r.line > clear_line, r.name .. " is required at line " .. r.line
+                .. ", above the clear at line " .. clear_line)
+            if r.name ~= "lib.signal" and not cleared[r.name] then
+                missing[#missing + 1] = r.name
+            end
+        end
+        assert_eq(#missing, 0, "required but not cleared: " .. table.concat(missing, ", "))
+    end)
+    it("keeps lib.signal (the registry other scripts share) and clears lib.item_data", function()
+        assert_false(cleared["lib.signal"], "lib.signal must stay loaded")
+        assert_true(cleared["lib.item_data"], "lib.threat_data reads lib.item_data at load")
+    end)
+end)
+
 print()
 print(string.format("%d passed, %d failed", pass, fail))
 if fail > 0 then
