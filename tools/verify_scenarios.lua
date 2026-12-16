@@ -27,8 +27,9 @@
 --   count        never fails: prints how many lines matched. For questions
 --                where either outcome is the answer (does he see the Hook?)
 --   no_event     no line of the event
---   no_event_raw no line holding this text anywhere (Lua errors are not
---                event lines, so they are matched as plain text)
+--   no_event_raw no line holding this text anywhere but in the brain's
+--                load banner (Lua errors are not event lines, so they are
+--                matched as plain text)
 --   timeline     never fails: the lines of all the listed events in log
 --                order, for reading what the brain did against what the
 --                probe saw (brain lines carry no clock, so order is all
@@ -48,12 +49,20 @@ local function read_log(path)
 end
 
 -- An event line reads `[LEVEL] [Script] event | k=v | ...`, or ends right
--- after the event name. Anchoring on " event |" or " event" at the end of
--- the line keeps `smoke_alert` from matching `smoke_alert_disable`.
+-- after the event name. The event is the first word after the two tags and
+-- must equal the name asked for, so `smoke_alert` never matches
+-- `smoke_alert_disable`. Matching anywhere in the line is not enough: the
+-- brain's load banner is one line that quotes its whole changelog, event
+-- names and all.
 local function is_event(line, event)
-    if line:find(" " .. event .. " |", 1, true) then return true end
-    local tail = " " .. event
-    return line:sub(-#tail) == tail
+    return line:match("^%[[^%]]*%] %[[^%]]*%] ([^%s|]+)") == event
+end
+
+-- The brain's load banner, `[INFO] [Sniper] Sniper brain v6.15.x loaded ...`.
+-- Plain-text checks skip it: it quotes old changelog entries, Lua errors
+-- included.
+local function is_banner(line)
+    return line:find("^%[[^%]]*%] %[[^%]]*%] %S+ brain v%d") ~= nil
 end
 
 local function line_matches(line, a)
@@ -189,11 +198,16 @@ line appears once.
     probe_boot = {
         setup = [[
 Any lobby with SniperProbe.lua next to Sniper.lua and the whole lib/ from the
-branch. Pick Sniper and wait until the game clock runs.
+branch, and the brain's Log verbosity (Brain > Diagnostics) at 3. Pick Sniper
+and wait until the game clock runs. A probe_boot without verbosity=3 means
+the brain writes few or none of the lines most runs read: set the slider
+before going on. probe_verbosity lines show each change during the session.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_loaded", show = 1 },
             { kind = "has_event", event = "probe_boot", kv = { "threat_rows=238", "threat_counter=264" }, show = 1 },
+            { kind = "has_event", event = "probe_boot", kv = { "verbosity=3" } },
+            { kind = "count", event = "probe_verbosity", show = 6 },
             { kind = "no_event", event = "probe_error" },
             NO_LUA_ERROR,
         },
@@ -217,10 +231,17 @@ tick_d (server ticks) from the probe_rate lines of the fight.
 Own BKB, Manta, Satanic, Ghost Scepter, Blade Mail and Crimson Guard, one at a
 time. Each time, press the panic key or take a targeted disable. Read
 cast_verify fired=y or fired=n for the item, and the probe_cast line beside it.
+Up to v6.15.298 these go out aimed at Sniper (probe_cast ord=cast_target) and
+do nothing: fired=n, cooldown unchanged (Manta twice in the 298 test run).
+From v6.15.299 they go out with no target (ord=cast_none) and each press
+should show fired=y.
 ]],
         asserts = {
             { kind = "has_event", event = "cast_verify", show = 6 },
-            { kind = "has_event", event = "probe_cast", show = 6 },
+            { kind = "has_event", event = "probe_cast", kv = { "ab=item_" }, show = 6 },
+            { kind = "count", event = "cast_verify", kv = { "fired=n" }, show = 3 },
+            { kind = "count", event = "probe_cast", kv = { "ab=item_", "ord=cast_target", "fired=n" }, show = 3 },
+            { kind = "count", event = "probe_cast", kv = { "ab=item_", "ord=cast_none" }, show = 6 },
         },
     },
 
@@ -278,11 +299,19 @@ v6.15.288 it skips the item instead: save_chain_skip reason=items_unusable.
     q06_slow_at_full_health = {
         setup = [[
 Drow Ranger or Viper attacks him at full health, Eul's or Pike ready.
+From v6.15.299 a low-severity threat above 75% health holds Eul's, Wind
+Waker, Glimmer, Lotus, BKB, Pipe, Aeon, Manta and Satanic: expect
+save_chain_skip reason=low_severity_high_hp (save=, hp=, threshold=0.75) and
+no Eul's. A cheap save such as Pike can still go for Frost Arrows, and
+no_effective_save_for_threat names what was held (held=). Up to 298 nothing
+holds them at full health.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_mod_me", kv = { "ev=create" }, show = 4 },
             { kind = "count", event = "threat_on_self", show = 2 },
-            { kind = "count", event = "layer2_save", show = 2 },
+            { kind = "count", event = "save_chain_skip", kv = { "reason=low_severity_high_hp" }, show = 4 },
+            { kind = "count", event = "no_effective_save_for_threat", show = 2 },
+            { kind = "count", event = "layer2_save", show = 4 },
         },
     },
 
@@ -597,15 +626,17 @@ the setup allows (lvl= on the lines). Read the t= of each mark on the target
 when Tusk gets modifier_tusk_snowball_movement (probe_mod_hero unit=tusk);
 and the roll's speed: spd= at the launch, spd= every half second on
 probe_mover, avg= on probe_proj_end.
-From v6.15.298 the mark on Sniper arms one save (tusk_snowball_armed):
-rolling=n means the mark came before the roll, rolling=y with a small dist=
-that it came only at the hit. The save goes as the ball arrives
-(armed_threat_fire key=tusk_snowball, with dist= still timed at v6's 1,200 a
-second, then layer2_save intent=armed_tusk_snowball and save_outcome). The
-Snowball at the ally shows tusk_snowball_seen mark=n and no save. Up to 297
-the save went at the cast (layer2_save intent=gap_close_tusk_snowball or
-threat_modifier_tusk_snowball_target), for the ally's Snowball too when Tusk
-faced Sniper. The timeline at the end puts both in log order.
+The 298 test run showed the mark and Tusk's roll modifier both start at the
+cast, so the launch is where probe_mover's spd leaves 0.
+From v6.15.298 the mark on Sniper arms one save (tusk_snowball_armed; its
+rolling= only says which of two same-tick events came first). The save goes
+as the ball arrives (armed_threat_fire key=tusk_snowball, its dist= timed at
+v6's 1,200 a second, then layer2_save intent=armed_tusk_snowball and
+save_outcome). The Snowball at the ally shows tusk_snowball_seen mark=n and
+no save. Up to 297 the save went at the cast (layer2_save
+intent=gap_close_tusk_snowball or threat_modifier_tusk_snowball_target), for
+the ally's Snowball too when Tusk faced Sniper. The timeline at the end puts
+both in log order.
 ]],
         asserts = {
             { kind = "has_any", events = { { event = "probe_mod_me", kv = { "snowball" } },
@@ -783,7 +814,7 @@ for _, a in ipairs(scenario.asserts) do
     elseif a.kind == "no_event_raw" then
         local got = {}
         for _, line in ipairs(log) do
-            if line:find(a.event, 1, true) then got[#got + 1] = line end
+            if line:find(a.event, 1, true) and not is_banner(line) then got[#got + 1] = line end
         end
         local ok = #got == 0
         if not ok then fail = fail + 1 end

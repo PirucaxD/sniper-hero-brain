@@ -42,6 +42,10 @@
 -- Q-21 (are the brain's status labels visible with the menu closed) has no
 -- line: it is a look at the screen.
 --
+-- probe_boot also carries the brain's Log verbosity (Brain > Diagnostics),
+-- and probe_verbosity marks each change of it. Most runs read the brain's
+-- own lines, and at 0 it writes none of them.
+--
 -- Two framework rules shape the code. The script sandbox has no _G, so
 -- engine tables are read as plain globals. And this file must not name the
 -- environment table explicitly: UCZone's parser refuses the whole file.
@@ -94,6 +98,7 @@ local P = {
     orders = { sec = -1 },
     anim_cap = {},
     eproj = {},
+    verbosity = nil, verbosity_next = 0,
     mod_born = {}, immune = {}, immune_next = 0,
     hp_last = nil, movers = {},
     turn = nil,
@@ -231,6 +236,15 @@ local function native_state(group)
     local ok, v = pcall(function() return w:Get() end)
     if not ok then return "?" end
     return v and "on" or "off"
+end
+
+-- The brain's Log verbosity slider, as text ("?" when the menu has none).
+local function brain_verbosity()
+    local w = find_widget("verbosity", "Heroes", "Hero List", "Sniper", "Brain", "Diagnostics", "Log verbosity")
+    if w == nil then return "?" end
+    local ok, v = pcall(function() return w:Get() end)
+    if not ok then return "?" end
+    return f0(v)
 end
 
 -- Units
@@ -1541,7 +1555,17 @@ local function boot_report()
     plog("probe_boot", "ver", VERSION, "map", tostring(call(GlobalVars.GetMapName)), "hero", uname(me),
         "lvl", f0(call(NPC.GetCurrentLevel, me)), "threat_rows", rows, "threat_counter", counter,
         "brain_registered", brain, "native", native, "hr", native_state("Hit & Run"),
-        "ow", native_state("Orb Walker"), "menu", yn(W.master ~= nil))
+        "ow", native_state("Orb Walker"), "menu", yn(W.master ~= nil), "verbosity", P.verbosity)
+end
+
+-- A line each time the brain's verbosity changes, checked once a second.
+local function verbosity_watch(t)
+    if t < P.verbosity_next then return end
+    P.verbosity_next = t + 1
+    local v = brain_verbosity()
+    if v == P.verbosity then return end
+    plog("probe_verbosity", "v", v, "was", P.verbosity)
+    P.verbosity = v
 end
 
 -- Each group runs under its own pcall, so one group's error costs that
@@ -1582,10 +1606,12 @@ local function tick()
         P.booted = true
         refresh_switches(t)
         rate_reset(t)
+        P.verbosity, P.verbosity_next = brain_verbosity(), t + 1
         step("boot", boot_report, t)
         step("take_aim_load", take_aim_report, "load")
     end
     refresh_switches(t)
+    step("verbosity", verbosity_watch, t)
     rate_updex(t)
     if t >= P.ab_next then
         P.ab_next = t + 1

@@ -289,6 +289,10 @@ local creep = new_unit({ name = "npc_dota_creep_badguys_melee", team = 3, pos = 
 
 menu[path("Heroes", "Hero List", "Sniper", "Extra Settings", "Hit & Run", "Enabled")] =
     { Get = function() return true end }
+-- The brain's slider starts at 0, as it stood in the 298 test run.
+local brain_verbosity = { v = 0 }
+menu[path("Heroes", "Hero List", "Sniper", "Brain", "Diagnostics", "Log verbosity")] =
+    { Get = function() return brain_verbosity.v end }
 
 -- Checks
 
@@ -374,7 +378,16 @@ tick(1)
 l = since_mark()
 expect(l, "boot: threat catalog counts from the synced lib", "probe_boot", "threat_rows=238",
     "threat_counter=264", "hr=on", "ow=?", "menu=y")
+expect(l, "boot: the brain's log verbosity", "probe_boot", "verbosity=0")
 expect(l, "boot: Take Aim stop at load", "probe_take_aim", "why=load", "stop=y", "hidden=y")
+
+-- Verbosity: a line for each change, read once a second, none while it holds.
+brain_verbosity.v = 3
+tick(90)
+l = since_mark()
+expect(l, "verbosity: the change to 3", "probe_verbosity", "v=3", "was=0")
+check("verbosity: one line for one change", #find(l, "probe_verbosity") == 1,
+    table.concat(find(l, "probe_verbosity"), "\n"))
 
 -- Rate (Q-01)
 
