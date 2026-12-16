@@ -1,150 +1,540 @@
 #!/usr/bin/env lua
--- tools/verify_scenarios.lua - verify expected brain behaviors after a demo.
+-- tools/verify_scenarios.lua: check a debug.log for the lines a demo
+-- scenario should leave behind.
 --
--- Workflow:
---   1. User runs a specific demo scenario (e.g., 1v1 vs Bara charging Sniper)
---   2. After the demo, user runs:  lua tools/verify_scenarios.lua bara_charge_1v1
---   3. Tool greps C:\Umbrella\debug.log for the expected event signatures
---      and reports pass/fail per assertion.
+--   lua5.4 tools/verify_scenarios.lua                      (lists the scenarios)
+--   lua5.4 tools/verify_scenarios.lua <scenario> [debug.log]
 --
--- This is a regression-prevention layer: when v6.x lessons land (e.g.,
--- "armed_threats_tick must respect responded_threats"), we record the
--- expected log signature here. Future demos that don't produce that
--- signature fail loudly.
+-- Workflow: play the scenario in a demo or lobby, then run the tool on
+-- C:\Umbrella\debug.log (the default). Each assertion greps the log for an
+-- event line and reports PASS or FAIL. The game has no test runner of its
+-- own, so a person plays the scenario and the tool reads what it left.
 --
--- This is NOT a game-side test runner - Umbrella doesn't expose one. The
--- workflow assumes a human plays the scenario; the tool just verifies the
--- log afterward.
+-- Two families of scenarios live here:
+--
+--   * Regression scenarios for the brain (bara_charge_1v1, combo_starter,
+--     ...). When a fix lands, the log line that proves it goes here, and a
+--     later demo that stops producing it fails loudly.
+--   * One scenario per lobby probe (q01_rate ... q24_ally_disable, shot_*,
+--     zone_*). These pair with probes/SniperProbe.lua and the lobby sheet.
+--     They check that the run produced the lines the question needs, and
+--     print those lines, so the answer can be read right below the result.
+--
+-- Assertion kinds:
+--   has_event    at least min_count lines of the event (default 1), each
+--                holding every kv fragment and matching `pattern` if given
+--   has_any      at least one line of any of the listed events
+--   count        never fails: prints how many lines matched. For questions
+--                where either outcome is the answer (does he see the Hook?)
+--   no_event     no line of the event
+--   no_event_raw no line holding this text anywhere (Lua errors are not
+--                event lines, so they are matched as plain text)
+-- `show = N` prints up to N of the matching lines under the result.
 
 local DEFAULT_LOG = [[C:\Umbrella\debug.log]]
 
 local function read_log(path)
     local f = io.open(path, "r")
     if not f then return nil, "cannot open " .. path end
-    local s = f:read("*a"); f:close()
+    local lines = {}
+    -- A log copied off Windows keeps its CRs on other systems.
+    for line in f:lines() do lines[#lines + 1] = line:gsub("\r$", "") end
+    f:close()
+    return lines
+end
+
+-- An event line reads `[LEVEL] [Script] event | k=v | ...`, or ends right
+-- after the event name. Anchoring on " event |" or " event" at the end of
+-- the line keeps `smoke_alert` from matching `smoke_alert_disable`.
+local function is_event(line, event)
+    if line:find(" " .. event .. " |", 1, true) then return true end
+    local tail = " " .. event
+    return line:sub(-#tail) == tail
+end
+
+local function line_matches(line, a)
+    if not is_event(line, a.event) then return false end
+    for _, frag in ipairs(a.kv or {}) do
+        if not line:find(frag, 1, true) then return false end
+    end
+    if a.pattern and not line:find(a.pattern) then return false end
+    return true
+end
+
+local function matching(log, a)
+    local out = {}
+    for _, line in ipairs(log) do
+        if line_matches(line, a) then out[#out + 1] = line end
+    end
+    return out
+end
+
+local function describe(a)
+    local s = a.event
+    if a.kv and #a.kv > 0 then s = s .. " [" .. table.concat(a.kv, ", ") .. "]" end
+    if a.pattern then s = s .. " ~" .. a.pattern end
     return s
 end
 
--- v6.15.2 H8: anchor event matching on the tlog separator. tlog() emits
---   [LEVEL] [Hero] event_name | k=v k2=v2 ...
--- So we look for ` event_name |` (with separator) OR ` event_name ` with
--- end-of-line (no kvs). This stops "smoke_alert" from also matching
--- "smoke_alert_disable" etc. via plain substring.
-local function _event_pattern(name)
-    return " " .. name .. " |", " " .. name .. "$"
-end
-local function has_event(log, event, opts)
-    opts = opts or {}
-    local min = opts.min_count or 1
-    local kv_list = opts.kv or {}
-    local pat_with_kv, pat_bare = _event_pattern(event)
-    local count = 0
-    for line in log:gmatch("[^\n]+") do
-        local hit = line:find(pat_with_kv, 1, true) or line:find(pat_bare)
-        if hit then
-            local match = true
-            for _, kv in ipairs(kv_list) do
-                if not line:find(kv, 1, true) then match = false; break end
-            end
-            if match then count = count + 1 end
-        end
+local function show_lines(lines, n)
+    for i = 1, math.min(n or 0, #lines) do
+        local l = lines[i]
+        if #l > 220 then l = l:sub(1, 217) .. "..." end
+        print("         " .. l)
     end
-    return count >= min, count
 end
 
-----------------------------------------------------------------------------
--- SCENARIOS
-----------------------------------------------------------------------------
---
--- Each scenario is { name = "...", setup = "...", asserts = { ... } }.
--- `setup` is human instructions for what to do in the demo.
--- Each assert is { kind = "has_event"|"no_event", event, ... opts }.
+-- Scenarios
+-- Each scenario is { setup = "...", asserts = { ... } }. `setup` says what
+-- to play. Probe scenarios assume SniperProbe.lua sits next to Sniper.lua
+-- with its switches on, and the brain's verbosity at 3 unless they say 1.
+
+local NO_LUA_ERROR = { kind = "no_event_raw", event = "attempt to call a nil value" }
 
 local scenarios = {
 
     bara_charge_1v1 = {
         setup = [[
-1v1 demo, Sniper vs Spirit Breaker. Build Sniper with: Pike, BKB in inventory.
-Let SB charge once into Sniper. Wait for response. Then exit demo.
-Verifies: armed_threats_tick fires AT MOST ONCE per charge (no v6.13 Bug #1
-regression), and the modseen diagnostic captures the charge modifier.
+1v1 demo, Sniper vs Spirit Breaker. Build Sniper with Pike and BKB.
+Let SB charge once into Sniper. Wait for the response, then leave the demo.
+Checks that armed_threats_tick fires for the charge and that the modseen
+diagnostic captures the charge modifier.
 ]],
         asserts = {
-            { kind = "has_event", event = "armed_threat_fire", min_count = 1 },
-            -- v6.15.2 H8: Lua-error lines aren't tlog-formatted, so we
-            -- substring-match the engine's "attempt to call" prefix.
-            { kind = "no_event_raw", event = "attempt to call a nil value" },
-            { kind = "has_event", event = "modseen",
-                kv = { "mod=modifier_spirit_breaker_charge_of_darkness" } },
+            { kind = "has_event", event = "armed_threat_fire" },
+            NO_LUA_ERROR,
+            { kind = "has_event", event = "modseen", kv = { "mod=modifier_spirit_breaker_charge_of_darkness" } },
         },
     },
 
     panic_key_smoke = {
         setup = [[
-Demo, Sniper alone. Bind Panic Save key in Brain menu. Press it once with no
-active threats and verify the save fires (or short-circuits with no Lua error).
-Then verify the v6.14.1 C3 fix: panic with empty chain doesn't permanently
-disable reaction window.
+Demo, Sniper alone. Bind the Panic Save key in the Brain menu. Press it once
+with no active threat: the save fires or stops early, with no Lua error.
 ]],
         asserts = {
-            { kind = "has_event", event = "panic_save_user_pressed", min_count = 1 },
-            { kind = "no_event_raw", event = "attempt to call a nil value" },
+            { kind = "has_event", event = "panic_save_user_pressed" },
+            NO_LUA_ERROR,
         },
     },
 
+    -- This one used to assert `layer1_dispatch`, a line the brain stopped
+    -- writing when the combo key was split into starter, teamfight and the
+    -- heavy starter, so it could not pass on any current build.
     combo_dispatch_basic = {
         setup = [[
-Demo, Sniper vs Bot. Hold combo key on a kill-grade target. Verifies the v6.14.1
-C1 fix (cluster_around_target was uncallable, build_layer1_ctx crashed). Should
-see layer1_dispatch lines and NO Lua errors mentioning cluster_around_target.
+Demo, Sniper vs one bot. Hold the combo key on the bot for a few seconds,
+release, then tap the key once. The hold runs the starter, the tap the
+heavy starter (Take Aim and Assassinate on command).
 ]],
         asserts = {
-            { kind = "has_event", event = "layer1_dispatch", min_count = 1 },
-            -- v6.15.2 H8: the regression we're guarding against is a Lua
-            -- error containing the function name. Use the raw kind for
-            -- error-string matching.
-            { kind = "no_event_raw", event = "attempt to call a nil value (field 'cluster_around_target')" },
+            { kind = "has_event", event = "combo_classify", kv = { "mode=starter" } },
+            { kind = "has_event", event = "starter", kv = { "decision=fire" }, show = 3 },
+            { kind = "has_event", event = "heavy_starter", show = 2 },
+            NO_LUA_ERROR,
+        },
+    },
+
+    combo_teamfight = {
+        setup = [[
+Demo, Sniper vs three or more bots close together. Hold the combo key for a
+few seconds while they are in range.
+]],
+        asserts = {
+            { kind = "has_event", event = "combo_classify", kv = { "mode=teamfight" } },
+            { kind = "has_event", event = "teamfight", kv = { "decision=fire" }, show = 3 },
+            NO_LUA_ERROR,
         },
     },
 
     smoke_alert_visibility = {
         setup = [[
-Demo, with smoke detection enabled in menu. Have 2 enemy bots move into a
-1500u radius then go dormant (run into fog). Within 30s, the HUD chip
-should flip to "alert" and (if HP <60%) BKB should pre-fire.
+Demo, with smoke detection on in the menu. Have two enemy bots come within
+1,500 and then go into the fog. Within 30 s the panel shows "alert" and, if
+health is under 60%, BKB goes out first.
 ]],
         asserts = {
-            { kind = "has_event", event = "smoke_alert", min_count = 1 },
+            { kind = "has_event", event = "smoke_alert" },
         },
     },
 
     match_summary_at_end = {
         setup = [[
-Play any full bot match to completion. After the Ancient explodes, check the
-match_summary log line appears once.
+Play any bot match to the end. After the Ancient falls, the match_summary
+line appears once.
 ]],
         asserts = {
-            { kind = "has_event", event = "match_summary", min_count = 1 },
-            { kind = "has_event", event = "modseen_summary", min_count = 1 },
+            { kind = "has_event", event = "match_summary" },
+            { kind = "has_event", event = "modseen_summary" },
         },
     },
 
+    -- Lobby probes
+
+    probe_boot = {
+        setup = [[
+Any lobby with SniperProbe.lua next to Sniper.lua and the whole lib/ from the
+branch. Pick Sniper and wait until the game clock runs.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_loaded", show = 1 },
+            { kind = "has_event", event = "probe_boot", kv = { "threat_rows=238", "threat_counter=264" }, show = 1 },
+            { kind = "no_event", event = "probe_error" },
+            NO_LUA_ERROR,
+        },
+    },
+
+    q01_rate = {
+        setup = [[
+Brain verbosity 1. A bot game with a real teamfight of 30 s or more, the
+combo key held through part of it. Read upd/updex (calls a second),
+step_min/step_max (frame counter step), cur_n (distinct clock values) and
+tick_d (server ticks) from the probe_rate lines of the fight.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_rate", min_count = 30, show = 3 },
+            { kind = "has_event", event = "combo_classify", kv = { "mode=teamfight" } },
+        },
+    },
+
+    q02_no_target_items = {
+        setup = [[
+Own BKB, Manta, Satanic, Ghost Scepter, Blade Mail and Crimson Guard, one at a
+time. Each time, press the panic key or take a targeted disable. Read
+cast_verify fired=y or fired=n for the item, and the probe_cast line beside it.
+]],
+        asserts = {
+            { kind = "has_event", event = "cast_verify", show = 6 },
+            { kind = "has_event", event = "probe_cast", show = 6 },
+        },
+    },
+
+    q03_aeon_disk = {
+        setup = [[
+Own only an Aeon Disk, off cooldown. Press the panic key, or take Dismember
+with every other save spent. Look for a layer2_save or issued line for it.
+]],
+        asserts = {
+            { kind = "count", event = "layer2_save", kv = { "aeon_disk" }, show = 2 },
+            { kind = "count", event = "issued", kv = { "aeon_disk" }, show = 2 },
+            { kind = "count", event = "probe_mod_me", kv = { "aeon" }, show = 2 },
+        },
+    },
+
+    q04_global_silence = {
+        setup = [[
+An enemy Silencer casts Global Silence with nobody near Sniper, Eul's ready.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mod_me", kv = { "global_silence" }, show = 1 },
+            { kind = "count", event = "threat_on_self", kv = { "mod=modifier_silencer_global_silence" }, show = 1 },
+            { kind = "count", event = "layer2_save", show = 2 },
+        },
+    },
+
+    q05_hexed = {
+        setup = [[
+Get hexed with a save item ready. Expect a layer2_save during the hex, then
+cast_verify fired=n (the game refuses items while hexed).
+]],
+        asserts = {
+            { kind = "has_any", events = { { event = "probe_mod_me", kv = { "ev=create", "sheep" } },
+                                           { event = "probe_mod_me", kv = { "ev=create", "voodoo" } },
+                                           { event = "probe_mod_me", kv = { "ev=create", "hex" } } }, show = 2 },
+            { kind = "count", event = "layer2_save", show = 2 },
+            { kind = "count", event = "cast_verify", kv = { "fired=n" }, show = 2 },
+            { kind = "count", event = "probe_cast", kv = { "hexed" }, show = 2 },
+        },
+    },
+
+    q06_slow_at_full_health = {
+        setup = [[
+Drow Ranger or Viper attacks him at full health, Eul's or Pike ready.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mod_me", kv = { "ev=create" }, show = 4 },
+            { kind = "count", event = "threat_on_self", show = 2 },
+            { kind = "count", event = "layer2_save", show = 2 },
+        },
+    },
+
+    q07_charge = {
+        setup = [[
+Spirit Breaker charges an ally past Sniper, then charges Sniper out of the fog.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mod_hero", kv = { "charge_of_darkness" }, show = 4 },
+            { kind = "count", event = "bara_charge_armed", show = 2 },
+            { kind = "count", event = "armed_threat_fire", show = 2 },
+            { kind = "count", event = "threat_unrecognized", show = 4 },
+        },
+    },
+
+    q08_hook = {
+        setup = [[
+Pudge throws Meat Hook at Sniper in plain sight, then along his line from
+beyond hook range. Neither brain line may appear: then he does not see it.
+]],
+        asserts = {
+            { kind = "has_any", events = { { event = "probe_gesture", kv = { "unit=pudge" } },
+                                           { event = "probe_anim", kv = { "unit=pudge" } } }, show = 4 },
+            { kind = "count", event = "pudge_hook_intercepted", show = 2 },
+            { kind = "count", event = "anim_gap_close_on_me", kv = { "hook" }, show = 2 },
+            { kind = "count", event = "probe_linear", kv = { "src=pudge" }, show = 2 },
+        },
+    },
+
+    q09_swift_slash = {
+        setup = [[
+An enemy Juggernaut casts Blade Fury, then Swift Slash, within 1,200 of him.
+]],
+        asserts = {
+            { kind = "has_any", events = { { event = "probe_anim", kv = { "unit=juggernaut" } },
+                                           { event = "probe_gesture", kv = { "unit=juggernaut" } } }, show = 4 },
+            { kind = "count", event = "anim_gap_close_on_me", kv = { "juggernaut" }, show = 2 },
+            { kind = "count", event = "layer2_save", show = 2 },
+        },
+    },
+
+    q10_fog = {
+        setup = [[
+Any enemy hero walks into the fog and stays there for 10 s. Read lvt_type:
+nil means the brain's fog veto has never applied.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_fog", kv = { "dormant=y" }, show = 4 },
+        },
+    },
+
+    q11_native_orders = {
+        setup = [[
+Load into a game with Hit & Run and Orb Walker on, then walk and attack by
+hand for a minute. Read native= and hr=/ow= in probe_boot, and look for
+added orders nobody prepared.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_boot", show = 1 },
+            { kind = "count", event = "probe_order", kv = { "cb=add", "prepared=n", "src=none" }, show = 4 },
+            { kind = "has_event", event = "probe_orders", show = 3 },
+        },
+    },
+
+    q12_cast_guard = {
+        setup = [[
+Brain verbosity 2 or more. Let channel punish cast R with no key held, then
+right-click away and press Stop during the aim.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_r_cast", kv = { "ev=start" }, show = 2 },
+            { kind = "count", event = "cast_protect_veto", show = 3 },
+            { kind = "count", event = "probe_order_not_added", show = 3 },
+        },
+    },
+
+    q13_linkens = {
+        setup = [[
+1v1 against a bot with Linken's Sphere. Hold the combo key for 10 s.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_r_cast", kv = { "ev=start" }, min_count = 2, show = 4 },
+            { kind = "count", event = "r_abort", kv = { "reason=linkens" }, show = 3 },
+        },
+    },
+
+    q14_bkb = {
+        setup = [[
+An enemy uses BKB in view. Read mi= and di= of the probe_immune line.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_immune", kv = { "mi=y" }, show = 2 },
+        },
+    },
+
+    q15_turn = {
+        setup = [[
+Stand still, order a move straight behind him, wait, repeat. Five times with
+Hit & Run and Orb Walker on, five times with both off.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_turn", min_count = 6, show = 10 },
+        },
+    },
+
+    q16_rooted_push = {
+        setup = [[
+Get rooted. Cast the grenade at his own feet, then Force Staff on himself.
+Read moved= of each probe_cast line.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_cast", kv = { "rooted=y" }, show = 4 },
+        },
+    },
+
+    q17_take_aim_stop = {
+        setup = [[
+Cast Take Aim, then press its stop ability while it runs.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_take_aim", kv = { "why=on" }, show = 4 },
+            { kind = "has_event", event = "probe_take_aim", kv = { "why=off" } },
+            { kind = "count", event = "probe_order", kv = { "sniper_take_aim_stop" }, show = 2 },
+        },
+    },
+
+    q18_duel = {
+        setup = [[
+Get duelled by Legion Commander with Pike and Satanic ready.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_cast", kv = { "duel=y" }, show = 4 },
+            { kind = "count", event = "cast_verify", show = 4 },
+        },
+    },
+
+    q19_r_runner = {
+        setup = [[
+Cast R on a target 2,900 away that runs straight away from him.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_r_cast", kv = { "ev=end" }, show = 4 },
+        },
+    },
+
+    q20_laguna = {
+        setup = [[
+Take a Laguna Blade, then a Finger of Death. Compare the t= of the caster's
+probe_anim line, the modifier line (if there is one at all) and the
+probe_hp_me line of the hit.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_hp_me", show = 4 },
+            { kind = "count", event = "probe_mod_me", kv = { "laguna" }, show = 2 },
+            { kind = "count", event = "probe_mod_me", kv = { "finger_of_death" }, show = 2 },
+            { kind = "count", event = "probe_anim", kv = { "unit=lina" }, show = 2 },
+            { kind = "count", event = "probe_anim", kv = { "unit=lion" }, show = 2 },
+        },
+    },
+
+    q21_menu_labels = {
+        setup = [[
+Close the menu during a game and look: are the brain's status labels visible
+anywhere on screen? Nothing in the log answers this one.
+]],
+        asserts = {},
+    },
+
+    q22_queue_rate = {
+        setup = [[
+Hold the combo key through a real fight. Divide the queue_observed lines by
+the seconds the key was held (combo= in probe_rate is the held share).
+]],
+        asserts = {
+            { kind = "count", event = "queue_observed", show = 3 },
+            { kind = "has_event", event = "probe_rate", show = 3 },
+        },
+    },
+
+    q23_puck = {
+        setup = [[
+An enemy Puck uses Phase Shift facing Sniper within 1,200, then again facing
+away from him.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mod_hero", kv = { "phase_shift" }, show = 4 },
+            { kind = "count", event = "probe_anim", kv = { "unit=puck" }, show = 4 },
+            { kind = "count", event = "layer2_save", kv = { "puck" }, show = 2 },
+            { kind = "count", event = "issued", kv = { "puck" }, show = 2 },
+        },
+    },
+
+    q24_ally_disable = {
+        setup = [[
+An enemy within 1,200 of Sniper casts a unit-target disable, or Dismember, on
+an ally.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mod_ally", show = 4 },
+            { kind = "count", event = "anim_hard_disable_on_me", show = 2 },
+            { kind = "count", event = "channel_layer15_skipped_target_self", show = 2 },
+            { kind = "count", event = "layer2_save", show = 2 },
+        },
+    },
+
+    shot_distances = {
+        setup = [[
+Assassinate a target dummy or a standing bot from 700, 1,500, 2,400 and
+3,000, with each build: no crit item, Daedalus, Daedalus with the +150 talent.
+Turn on the framework's unsafe mode for the per-hit lines.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_shot", kv = { "ev=launch" }, min_count = 12, show = 2 },
+            { kind = "has_event", event = "probe_shot", kv = { "ev=end" }, min_count = 12 },
+            { kind = "count", event = "probe_shot_hit", show = 4 },
+            { kind = "count", event = "probe_shot_mod", show = 2 },
+        },
+    },
+
+    shot_barriers = {
+        setup = [[
+Assassinate a target that carries a magic barrier (Pipe of Insight), then one
+with an all-damage barrier, with unsafe mode on.
+]],
+        asserts = {
+            { kind = "count", event = "probe_shot", kv = { "ev=launch" }, pattern = "bar=p%d+/m[1-9]", show = 2 },
+            { kind = "count", event = "probe_shot", kv = { "ev=launch" }, pattern = "bar=p%d+/m%d+/a[1-9]", show = 2 },
+            { kind = "count", event = "probe_shot_hit", show = 4 },
+        },
+    },
+
+    kill_refund = {
+        setup = [[
+With cooldowns on, kill a bot hero with Assassinate at R level 1, 2 and 3.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_r_kill", min_count = 3, show = 3 },
+        },
+    },
+
+    zone_ticks = {
+        setup = [[
+Cast one Shrapnel on a target dummy or a bot that stands still, and let it
+run out. The t= of probe_zone_hp lines gives the tick spacing and the first
+tick after arming.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_zone", kv = { "ev=cast" }, show = 1 },
+            { kind = "has_event", event = "probe_zone_hp", min_count = 5, show = 6 },
+            { kind = "count", event = "probe_zone_mod", show = 3 },
+            { kind = "count", event = "probe_zone_ent", show = 3 },
+            { kind = "count", event = "probe_zone_particle", show = 2 },
+        },
+    },
+
+    zone_stack = {
+        setup = [[
+Cast two Shrapnels on the same spot over a standing target, the second one
+second after the first.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_zone", kv = { "ev=cast" }, min_count = 2 },
+            { kind = "has_event", event = "probe_zone_hp", pattern = "zones=%d+@%d+,", show = 6 },
+        },
+    },
 }
 
-----------------------------------------------------------------------------
--- MAIN
-----------------------------------------------------------------------------
+-- Main
 
 local function usage()
-    print("Usage: lua tools/verify_scenarios.lua <scenario> [log_path]")
+    print("Usage: lua5.4 tools/verify_scenarios.lua <scenario> [log_path]")
     print("")
     print("Scenarios:")
-    for k, s in pairs(scenarios) do
-        local first_line = (s.setup or ""):match("^%s*(.-)\n") or "(no description)"
-        print("  " .. k .. "\t" .. first_line)
+    local names = {}
+    for k in pairs(scenarios) do names[#names + 1] = k end
+    table.sort(names)
+    for _, k in ipairs(names) do
+        local first = (scenarios[k].setup or ""):match("^%s*(.-)\n") or "(no description)"
+        print(string.format("  %-24s %s", k, first))
     end
-    print("")
-    print("If <scenario> is omitted or unknown, prints this help.")
 end
 
 local sname = arg[1]
@@ -156,31 +546,50 @@ local log, err = read_log(lpath)
 if not log then io.stderr:write(err .. "\n"); os.exit(2) end
 
 print("Scenario: " .. sname)
-print("Setup:" .. scenario.setup)
+print("Setup:\n" .. scenario.setup)
 print("Asserts:")
 local fail = 0
-for i, a in ipairs(scenario.asserts) do
+for _, a in ipairs(scenario.asserts) do
     if a.kind == "has_event" then
-        local ok, count = has_event(log, a.event, a)
-        local marker = ok and "PASS" or "FAIL"
+        local got = matching(log, a)
+        local need = a.min_count or 1
+        local ok = #got >= need
         if not ok then fail = fail + 1 end
-        print(string.format("  [%s] has_event %s (count=%d, need>=%d)",
-            marker, a.event, count, a.min_count or 1))
+        print(string.format("  [%s] has_event %s (count=%d, need>=%d)", ok and "PASS" or "FAIL",
+            describe(a), #got, need))
+        show_lines(got, a.show)
+    elseif a.kind == "has_any" then
+        local got, names = {}, {}
+        for _, e in ipairs(a.events) do names[#names + 1] = describe(e) end
+        for _, line in ipairs(log) do
+            for _, e in ipairs(a.events) do
+                if line_matches(line, e) then got[#got + 1] = line; break end
+            end
+        end
+        local ok = #got > 0
+        if not ok then fail = fail + 1 end
+        print(string.format("  [%s] has_any %s (count=%d)", ok and "PASS" or "FAIL",
+            table.concat(names, " or "), #got))
+        show_lines(got, a.show)
+    elseif a.kind == "count" then
+        local got = matching(log, a)
+        print(string.format("  [INFO] count %s: %d", describe(a), #got))
+        show_lines(got, a.show)
     elseif a.kind == "no_event" then
-        -- v6.15.2 H8: anchored match (same shape as has_event). Substring
-        -- match would flag legitimate references to the same name (e.g.
-        -- "cluster_around_target_count=3" matching the error-check name).
-        local pat_with_kv, pat_bare = _event_pattern(a.event)
-        local ok = not (log:find(pat_with_kv, 1, true) or log:find(pat_bare))
+        local got = matching(log, a)
+        local ok = #got == 0
         if not ok then fail = fail + 1 end
-        print(string.format("  [%s] no_event %s",
-            ok and "PASS" or "FAIL", a.event))
+        print(string.format("  [%s] no_event %s (count=%d)", ok and "PASS" or "FAIL", describe(a), #got))
+        show_lines(got, 3)
     elseif a.kind == "no_event_raw" then
-        -- Plain substring match for non-tlog log lines (e.g., Lua errors).
-        local ok = not log:find(a.event, 1, true)
+        local got = {}
+        for _, line in ipairs(log) do
+            if line:find(a.event, 1, true) then got[#got + 1] = line end
+        end
+        local ok = #got == 0
         if not ok then fail = fail + 1 end
-        print(string.format("  [%s] no_event_raw %s",
-            ok and "PASS" or "FAIL", a.event))
+        print(string.format("  [%s] no_event_raw %s", ok and "PASS" or "FAIL", a.event))
+        show_lines(got, 3)
     end
 end
 print(string.format("\n%d assertions, %d failures.", #scenario.asserts, fail))
