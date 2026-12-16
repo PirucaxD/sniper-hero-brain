@@ -641,12 +641,18 @@ and the roll's speed: spd= at the launch, spd= every half second on
 probe_mover, avg= on probe_proj_end.
 The 298 test run showed the mark and Tusk's roll modifier both start at the
 cast, so the launch is where probe_mover's spd leaves 0.
-From v6.15.298 the mark on Sniper arms one save (tusk_snowball_armed; its
-rolling= only says which of two same-tick events came first). The save goes
-as the ball arrives (armed_threat_fire key=tusk_snowball, its dist= timed at
-v6's 1,200 a second, then layer2_save intent=armed_tusk_snowball and
-save_outcome). The Snowball at the ally shows tusk_snowball_seen mark=n and
-no save. Up to 297 the save went at the cast (layer2_save
+From v6.15.298 the mark on Sniper arms one save (tusk_snowball_armed). The
+save goes as the ball arrives (armed_threat_fire key=tusk_snowball, its dist=
+timed at v6's 1,200 a second, then layer2_save intent=armed_tusk_snowball and
+save_outcome). On 298 to 301 the ball counts as rolling from the cast, so
+from about 500 away the save goes at the cast, and rolling= on
+tusk_snowball_armed means nothing. From v6.15.302 the entry waits for the
+launch: armed_threat_wait_start (verbosity 3) while Tusk gathers, then
+armed_threat_started with moved= (units Tusk has left his gather spot, over
+50) and after= (seconds from the mark), or armed_threat_start_unseen after
+3.5 s. The mark's t= plus that after= should land where probe_mover's spd
+leaves 0. The Snowball at the ally shows tusk_snowball_seen mark=n and no
+save. Up to 297 the save went at the cast (layer2_save
 intent=gap_close_tusk_snowball or threat_modifier_tusk_snowball_target), for
 the ally's Snowball too when Tusk faced Sniper. The timeline at the end puts
 both in log order.
@@ -661,6 +667,7 @@ both in log order.
             -- v6.15.298 and later
             { kind = "count", event = "tusk_snowball_armed", show = 6 },
             { kind = "count", event = "tusk_snowball_seen", show = 6 },
+            { kind = "count", event = "armed_threat_wait_start", kv = { "key=tusk_snowball" }, show = 4 },
             { kind = "count", event = "armed_threat_started", kv = { "key=tusk_snowball" }, show = 4 },
             { kind = "count", event = "armed_threat_start_unseen", kv = { "key=tusk_snowball" }, show = 2 },
             { kind = "count", event = "armed_threat_fire", kv = { "key=tusk_snowball" }, show = 4 },
@@ -670,20 +677,24 @@ both in log order.
             { kind = "count", event = "tusk_snowball_wait_caster", show = 2 },
             { kind = "count", event = "tusk_snowball_mark_after_save", show = 2 },
             { kind = "count", event = "tusk_snowball_cleared", show = 4 },
+            -- v6.15.302 and later: started once Tusk leaves his gather spot
+            { kind = "count", event = "armed_threat_started", kv = { "key=tusk_snowball", "moved=" }, show = 4 },
+            -- v6.15.298 to 301: started at the cast
+            { kind = "count", event = "tusk_snowball_armed", kv = { "rolling=" }, show = 2 },
             -- up to v6.15.297
             { kind = "count", event = "layer2_save", kv = { "intent=gap_close_tusk_snowball" }, show = 3 },
             { kind = "count", event = "layer2_save", kv = { "intent=threat_modifier_tusk_snowball_target" },
               show = 3 },
-            { kind = "timeline", show = 80, events = {
+            { kind = "timeline", show = 160, events = {
                 { event = "probe_anim", kv = { "unit=tusk" } },
                 { event = "probe_mod_me", kv = { "snowball" } },
                 { event = "probe_mod_hero", kv = { "snowball" } },
-                { event = "probe_mover", kv = { "unit=tusk", "ev=start" } },
-                { event = "probe_mover", kv = { "unit=tusk", "ev=end" } },
+                { event = "probe_mover", kv = { "unit=tusk" } },
                 { event = "probe_proj", kv = { "ab=tusk_snowball" } },
                 { event = "probe_proj_end", kv = { "ab=tusk_snowball" } },
                 { event = "tusk_snowball_armed" },
                 { event = "tusk_snowball_seen" },
+                { event = "armed_threat_wait_start", kv = { "key=tusk_snowball" } },
                 { event = "armed_threat_started", kv = { "key=tusk_snowball" } },
                 { event = "armed_threat_start_unseen", kv = { "key=tusk_snowball" } },
                 { event = "armed_threat_fire", kv = { "key=tusk_snowball" } },
