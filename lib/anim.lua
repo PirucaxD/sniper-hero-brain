@@ -11,6 +11,9 @@
 ---    firehose rate).
 ---  • OnUnitAnimation tries integer activity first, then sequenceName string.
 ---  • Local hero animations are not dispatched (we know our own state).
+---  • Casts made as gestures (OnUnitAddGesture: Axe's Berserker's Call) are
+---    read only when a brain asks with Anim.Wire(callbacks, { gestures = true })
+---    (ledger L-044); the same map, and an event with `gesture = true`.
 ---  • Stolen/invoked abilities (Rubick, Invoker) are out of scope for v1 -
 ---    TODO when the first such hero needs it.
 
@@ -60,6 +63,17 @@ local function reap_dispatched()
         if v + 120 < f then dispatched[k] = nil end
     end
 end
+
+-- Ledger L-044 (Bex v0.6.2): casts made as gestures. A cast the game sends
+-- both as an animation and as a gesture must fire once: the gesture handler
+-- drops a dispatch of the same caster and ability within GESTURE_DEDUP_S of
+-- the last one. `cast_seen` ("<caster index>:<ability>" -> time) is written
+-- by dispatch() only once a brain has wired the gestures (gestures_on), so a
+-- brain that has not (Lina, Sniper) runs exactly as before. One key per
+-- caster and ability, overwritten: the table stays small.
+Anim.GESTURE_DEDUP_S = 0.3
+local gestures_on = false
+local cast_seen = {}
 
 ----------------------------------------------------------------------------
 -- public API: registration
@@ -116,7 +130,9 @@ function Anim.RegisterParticlePattern(substr, signature)
 end
 
 ---Subscribe to a role. Multiple subscribers per role are allowed.
----Callback receives `{caster, ability_name, role, raw, target_self}`.
+---Callback receives `{caster, ability_name, role, raw, target_self}`; an
+---animation event also carries the map entry's `range` and `instant_target`
+---(nil when the entry has none; ledger L-028), a particle event `target`.
 ---@param role string
 ---@param fn   fun(event:table)
 function Anim.Subscribe(role, fn)
@@ -139,6 +155,33 @@ end
 -- before the 30-degree compare.
 local DEFAULT_ANGLE_DEG = 30
 local DEFAULT_RANGE = 1200
+
+---Is `caster` aimed at `unit`? The test the animation path runs for the
+---local hero (compute_target_self below), for any unit, so a brain can ask
+---it for an ally (Bex v0.4.0, ledger L-028): `unit` is not on the caster's
+---team, stands within `range` of him (DEFAULT_RANGE, 1200, when nil) and,
+---unless `instant` (a unit-target cast, see below), is within 30 degrees of
+---his facing. The second value is that angle in degrees (nil when `instant`
+---skips the facing test), so a caller can take the unit nearest his facing
+---line when several pass.
+---@param caster any
+---@param unit any
+---@param range number|nil
+---@param instant boolean|nil
+---@return boolean aimed
+---@return number|nil angle_deg
+function Anim.IsAimedAt(caster, unit, range, instant)
+    if not caster or not unit or unit == caster then return false end
+    if Entity.IsSameTeam(unit, caster) then return false end
+    local pos = Entity.GetAbsOrigin(unit)
+    if not pos then return false end
+    if not NPC.IsPositionInRange(caster, pos, range or DEFAULT_RANGE) then return false end
+    if instant then return true end
+    -- facing gate (FindRotationAngle is radians - math.deg before compare)
+    local angle = math.deg(math.abs(NPC.FindRotationAngle(caster, pos)))
+    if angle > DEFAULT_ANGLE_DEG then return false, angle end
+    return true, angle
+end
 
 local function compute_target_self(caster, ability_range, instant_target)
     local me = Heroes.GetLocal()
@@ -168,6 +211,10 @@ end
 
 local function dispatch(role, event, dedup_key)
     if dedup(dedup_key) then return end
+    if gestures_on and event.caster and event.ability_name then   -- L-044: for the gesture handler's dedup
+        local okx, idx = pcall(Entity.GetIndex, event.caster)
+        if okx and idx then cast_seen[tostring(idx) .. ":" .. tostring(event.ability_name)] = now() end
+    end
     local arr = subscribers[role]
     if not arr then return end
     for i = 1, #arr do
@@ -219,12 +266,17 @@ function Anim.OnUnitAnimation_handler(data)
     -- v6.15.250: also thread `instant_target` so unit-target abilities can
     -- bypass the facing gate (see compute_target_self comment).
     local target_self = compute_target_self(caster, entry.range, entry.instant_target)
+    -- Bex v0.4.0 (ledger L-028): the entry's range and instant_target ride
+    -- on the event, so a subscriber can run Anim.IsAimedAt for another unit
+    -- (an ally) with the same numbers. Both nil when the entry has none.
     local event = {
-        caster       = caster,
-        ability_name = entry.ability,
-        role         = entry.role,
-        raw          = data,
-        target_self  = target_self,
+        caster         = caster,
+        ability_name   = entry.ability,
+        role           = entry.role,
+        raw            = data,
+        target_self    = target_self,
+        range          = entry.range,
+        instant_target = entry.instant_target,
     }
     local key = "a:" .. Entity.GetIndex(caster) .. ":" .. tostring(data.activity) .. ":" .. frame()
     dispatch(entry.role, event, key)
@@ -233,6 +285,55 @@ function Anim.OnUnitAnimation_handler(data)
     -- hero with no particle subscriptions accumulated dispatched keys
     -- unbounded over the match.
     reap_dispatched()
+end
+
+-- Ledger L-044 (Bex v0.6.2): OnUnitAddGesture. Some casts reach the client
+-- only as a gesture (Axe's Berserker's Call: KV AbilityCastGestureSlot
+-- DEFAULT; field test 6 saw no animation for it). The caster is data.npc;
+-- its map is looked up by data.activity, then data.sequenceName, as the
+-- animation handler does, and the same event goes out with gesture = true.
+-- A `false` entry is skipped; the local hero's own gestures are not
+-- dispatched. The game sends a gesture event for every unit, so a unit with
+-- no map costs one name lookup. A dispatch of the same caster and ability
+-- within GESTURE_DEDUP_S (animation, particle or gesture) drops this one;
+-- the animation path itself does not check. Wire chains this handler only
+-- with opts.gestures; its body runs in pcall (Wire calls handlers bare).
+local function gesture_body(data)
+    local caster = data.npc
+    if not caster then return end
+    local me = Heroes.GetLocal()
+    if me and caster == me then return end
+    local map = maps[NPC.GetUnitName(caster)]
+    if not map then return end
+    local entry = map[data.activity]
+    if entry == nil and data.sequenceName then
+        entry = map[data.sequenceName]
+    end
+    if entry == nil or entry == false then return end
+    local idx = Entity.GetIndex(caster)
+    local last = cast_seen[tostring(idx) .. ":" .. tostring(entry.ability)]
+    if last and now() - last < Anim.GESTURE_DEDUP_S then return end
+    local event = {
+        caster         = caster,
+        ability_name   = entry.ability,
+        role           = entry.role,
+        raw            = data,
+        target_self    = compute_target_self(caster, entry.range, entry.instant_target),
+        range          = entry.range,
+        instant_target = entry.instant_target,
+        gesture        = true,
+    }
+    local key = "g:" .. tostring(idx) .. ":" .. tostring(data.activity) .. ":" .. frame()
+    dispatch(entry.role, event, key)
+    reap_dispatched()
+end
+
+function Anim.OnUnitAddGesture_handler(data)
+    if type(data) ~= "table" then return end
+    local ok, err = pcall(gesture_body, data)
+    if not ok then
+        Log.Write("[anim] gesture handler error: " .. tostring(err))
+    end
 end
 
 -- v6.15.241 (clue C2): substring-name fallback for OnParticleCreate. The
@@ -306,7 +407,10 @@ function Anim.OnParticleCreate_handler(data)
 end
 
 ---@param callbacks table
-function Anim.Wire(callbacks)
+---@param opts table|nil ledger L-044: { gestures = true } also chains
+---       OnUnitAddGesture (casts made as gestures). Without it nothing new
+---       is chained and the module runs as before.
+function Anim.Wire(callbacks, opts)
     local function chain(name, ours)
         local prev = callbacks[name]
         callbacks[name] = function(...)
@@ -316,6 +420,10 @@ function Anim.Wire(callbacks)
     end
     chain("OnUnitAnimation",  Anim.OnUnitAnimation_handler)
     chain("OnParticleCreate", Anim.OnParticleCreate_handler)
+    if type(opts) == "table" and opts.gestures == true then
+        gestures_on = true
+        chain("OnUnitAddGesture", Anim.OnUnitAddGesture_handler)
+    end
 end
 
 ----------------------------------------------------------------------------

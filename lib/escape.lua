@@ -98,8 +98,8 @@ local Target = require("lib.target")
 ---state. KNOWN CEILING: the store also survives ACROSS matches in one client session, so
 ---a recycled entity handle can inherit a stale stamp (a LARGE age). Per consumer that
 ---cuts BOTH WAYS: FogProximityRisk SKIPS an enemy aged past its cap (LESS caution), while
----AdvanceRiskScore keeps a huge probable disc in reach and inflates the fog score (MORE
----caution for Lina's FC gates). Pre-merge, each script load began with an empty tracker.
+---AdvanceRiskScore keeps a huge disc (MORE caution) only for callers without opts.age_cap; one
+---passing it (Lina from v0.5.185) treats the stale stamp as age 0. Pre-merge, each script load began with an empty tracker.
 
 local Vision = {}
 
@@ -124,7 +124,12 @@ if not _vstore then
                 wired = setmetatable({}, { __mode = "k" }) }
     if _vreg then _vreg["__LIB_VISION_STORE"] = _vstore end
 end
+-- v0.1.409 build 1 (TINKER_FOG_TRACKER_DESIGN.md): the SHADOW stamp table. Defaulted ON
+-- ATTACH per the FUTURE-STORE-FIELDS rule above, never only in the create branch, so an
+-- old-shape store surviving a mid-session lib upgrade gains the field instead of nil-crashing.
+_vstore.last_seen_sh = _vstore.last_seen_sh or {}
 local last_seen = _vstore.last_seen     -- entity -> monotonic seconds at which it went dormant
+local last_seen_sh = _vstore.last_seen_sh   -- entity -> clock() at the dtype-1 (ENTER dormancy) callback
 local types = _vstore.types             -- probe counters: the callback surface is UNPROVEN
 
 ---Monotonic seconds. `GlobalVars.GetCurTime` is what the FogSnapshot note documents as the
@@ -137,13 +142,16 @@ local function clock()
 end
 
 ---OnSetDormant handler. The signature is `(npc, type)` where `type` is an
----`Enum.DormancyType` the docs describe only as "the type of change" - they do NOT say
----which value means ENTERING dormancy, nor whether the callback fires for enemy heroes at
----all. So `type` is RECORDED but never trusted for logic; the documented
----`Entity.IsDormant` decides. This codebase has been burned three times by assuming API
----semantics (NPC.GetAttackDamage, Ability.GetCooldownTimeRemaining,
----NPC.GetModifierRemaining), so the recorded values teach us the enum from a real log
----instead of a guess.
+---`Enum.DormancyType`, documented in the 2026-11-06 docs: ENTITY_NOT_DORMANT 0, ENTITY_DORMANT 1,
+---ENTITY_SUSPENDED 2. g401 had already derived the 0/1 mapping from data (type counters against the
+---probe's fog census, 73 windows, zero contradictions): dtype 1 = ENTERING
+---dormancy, 0 = LEAVING. As of v0.1.410 the dtype IS the trusted stamp gate;
+---`Entity.IsDormant` is probed here ONLY for the types diagnostic, because g401 also
+---proved it reads false INSIDE this callback (the engine applies the flag after it), which
+---is why the original if-dorm gate stamped nothing across 46 logs. This codebase has been
+---burned three times by assuming API semantics (NPC.GetAttackDamage,
+---Ability.GetCooldownTimeRemaining, NPC.GetModifierRemaining); the recorded-then-derive
+---approach here is the counterexample that worked.
 ---@param npc userdata
 ---@param dtype any
 function Vision.OnSetDormant_handler(npc, dtype)
@@ -162,8 +170,18 @@ function Vision.OnSetDormant_handler(npc, dtype)
     if Entity and Entity.IsDormant then dorm = Entity.IsDormant(npc) end
     local k = tostring(dtype) .. "/" .. tostring(dorm)
     types[k] = (types[k] or 0) + 1
-    if dorm then
-        last_seen[npc] = clock()        -- the moment it left vision IS the last-seen time
+    -- v0.1.410 BUILD 2, THE FLIP (TINKER_FOG_TRACKER_DESIGN.md section 6): the LIVE stamp now
+    -- rides the dtype, exactly like the shadow that validated it (g402+g403: tracker stamped
+    -- both games, DISSOLVED 1 >= NEW-VETO 0, zero fresh-fog vetoes). dtype 1 = ENTERING
+    -- dormancy, derived from g401 data with zero contradictions in 73 windows. The old
+    -- if-dorm gate is DELETED: g401 proved Entity.IsDormant reads false inside this callback
+    -- (the engine applies the flag after it), so it stamped nothing across 46 logs. dorm stays
+    -- probed above ONLY for the types diagnostic, which is the instrument that would reveal an
+    -- engine patch changing either surface. The shadow table keeps stamping so the build-1
+    -- riders become a live self-check: prisk_sh must now EQUAL prisk on every logged pair.
+    if tostring(dtype) == "1" then
+        last_seen_sh[npc] = clock()
+        last_seen[npc] = clock()
     end
 end
 
@@ -190,13 +208,32 @@ function Vision.LastSeen(e)
     return last_seen[e]
 end
 
----@return table { tracked = number, events = number, types = table }
+---SHADOW twin of Age (v0.1.409 build 1): same contract, reading the dtype-gated shadow
+---table. Consumed ONLY by Tinker's shadow-risk riders; Lina/Sniper never call it. KEPT
+---through the v0.1.410 flip's validation as a live self-check (both tables now stamp on
+---the same gate, so shadow must equal live on every logged pair); deletion candidate
+---after v0.1.410 validates.
+---@param e userdata
+---@return number|nil 0 when visible now; seconds since the shadow stamp; nil when never seen
+function Vision.AgeShadow(e)
+    if not e then return nil end
+    if Entity and Entity.IsDormant and not Entity.IsDormant(e) then return 0 end
+    local t = last_seen_sh[e]
+    if not t then return nil end
+    local a = clock() - t
+    return (a < 0) and 0 or a
+end
+
+---@return table { tracked = number, tracked_sh = number, events = number, types = table }
 ---`events` is the field that proves whether OnSetDormant fires at all. If it stays 0 in a
----real game, this whole facility is inert and every consumer is unchanged.
+---real game, this whole facility is inert and every consumer is unchanged. tracked_sh
+---(v0.1.409) is the SHADOW count: the build-1 health check that must climb with fog activity.
 function Vision.Stats()
     local n = 0
     for _ in pairs(last_seen) do n = n + 1 end
-    return { tracked = n, events = _vstore.events, types = types }
+    local nsh = 0
+    for _ in pairs(last_seen_sh) do nsh = nsh + 1 end
+    return { tracked = n, tracked_sh = nsh, events = _vstore.events, types = types }
 end
 
 ---Idempotent; mirrors lib/damage.lua's Init contract.
@@ -247,8 +284,9 @@ local Escape = {}
 ---  turn_factor in [0, 1] (1 = enemy facing 180deg away from landing)
 ---  score += base * (1 - turn_factor * 0.5)   -- cap reduction at 50%
 ---
----Towers intentionally not counted - no clean enemy-tower-in-radius
----API and the hero-only term closes the documented blind spot.
+---Towers are not counted here (unchanged since the extraction).
+---Escape.DangerAtPosTowers below adds them (ledger L-026); a caller
+---opts in by passing it as danger_fn.
 ---
 ---@param me userdata defender entity (for team lookup)
 ---@param pos userdata world position to score
@@ -293,6 +331,58 @@ function Escape.DangerAtPos(me, pos)
     return score
 end
 
+-- Bex v0.3.3, ledger L-026 (plan 5.9, M2): enemy towers in the danger score.
+-- [GUESS] numbers. A tower's attack range is 700 (lib/unit_data, 7.42a),
+-- counted from the tower's hull edge to the target's, so it reaches about
+-- 850 from the tower's centre; the term fades to 0 over the next 150. A
+-- tower in reach weighs 30, as much as one enemy hero standing on the spot
+-- in DangerAtPos.
+Escape.TOWER_REACH  = 850
+Escape.TOWER_FADE   = 150
+Escape.TOWER_WEIGHT = 30
+
+---DangerAtPos plus every live enemy tower that reaches pos. Towers are
+---buildings and always visible, so there is no fog handling. Reads the
+---engine's Towers.InRadius (the global, as Map.TowersInRadius does;
+---lib/escape does not require lib/map) in pcall; without that API the
+---result equals DangerAtPos. A caller opts in by passing this function as
+---danger_fn to SafePushDestination, PickDir or ComputeSafeDest, or as
+---cfg.danger_fn to TrySelfPush. Bex v0.3.3 does; Lina, Sniper and Tinker
+---do not, so nothing changes for them.
+---@param me userdata defender entity (for team lookup)
+---@param pos userdata world position to score
+---@param opts table|nil { tower_reach, tower_fade, tower_weight } overrides
+---@return number score (higher = more dangerous; lower is safer)
+function Escape.DangerAtPosTowers(me, pos, opts)
+    local score = Escape.DangerAtPos(me, pos)
+    if not me or not pos then return score end
+    local okf, in_radius = pcall(function() return Towers.InRadius end)
+    if not okf or type(in_radius) ~= "function" then return score end
+    local o = opts or {}
+    local reach  = o.tower_reach  or Escape.TOWER_REACH
+    local fade   = o.tower_fade   or Escape.TOWER_FADE
+    local weight = o.tower_weight or Escape.TOWER_WEIGHT
+    local ok, list = pcall(in_radius, pos, reach + fade, Entity.GetTeamNum(me),
+                           Enum.TeamType.TEAM_ENEMY)
+    if not ok or type(list) ~= "table" then return score end
+    for i = 1, #list do
+        local t = list[i]
+        if t then
+            local okp, tp = pcall(Entity.GetAbsOrigin, t)
+            local oka, alive = pcall(Entity.IsAlive, t)
+            if okp and tp and oka and alive then
+                local d = pos:Distance2D(tp)
+                if d <= reach then
+                    score = score + weight
+                elseif fade > 0 and d < reach + fade then
+                    score = score + weight * (1 - (d - reach) / fade)
+                end
+            end
+        end
+    end
+    return score
+end
+
 ---Validate a candidate landing as a save target. Checks:
 ---  (1) terrain traversability via GridNav.IsTraversableFromTo
 ---  (2) when a specific threat is known, dest must INCREASE distance
@@ -310,10 +400,12 @@ end
 ---       supplied by PickDir once across all candidates so the current-spot
 ---       scan is not repeated per candidate. Falls back to a local scan if nil.
 ---@return userdata|nil dest_pos if safe, nil otherwise
+---@param danger_fn fun(me:userdata, pos:userdata):number|nil ledger L-026:
+---       the danger score to use; nil = Escape.DangerAtPos (as before).
 ---@return number|nil d_land v0.5.83: the landing danger computed by the
 ---       centroid branch, so PickDir can rank without re-scanning. nil on the
 ---       threat-hint branch (which does no danger scan).
-function Escape.SafePushDestination(me, dest_pos, threat_caster_hint, danger_now)
+function Escape.SafePushDestination(me, dest_pos, threat_caster_hint, danger_now, danger_fn)
     if not me or not dest_pos then return nil end
     local me_pos = Entity.GetAbsOrigin(me)
     if not me_pos then return nil end
@@ -333,8 +425,9 @@ function Escape.SafePushDestination(me, dest_pos, threat_caster_hint, danger_now
     -- it for ranking (it was re-scanning DangerAtPos(landing) a second time per
     -- candidate). danger_now (current-spot danger) is hoisted by the caller
     -- across all candidates; fall back to a local scan when not supplied.
-    local d_land = Escape.DangerAtPos(me, dest_pos)
-    local d_cur  = danger_now or Escape.DangerAtPos(me, me_pos)
+    local danger = danger_fn or Escape.DangerAtPos
+    local d_land = danger(me, dest_pos)
+    local d_cur  = danger_now or danger(me, me_pos)
     if d_land > d_cur + 12 then
         return nil
     end
@@ -364,10 +457,12 @@ end
 ---@param push_distance number how far the save moves the defender
 ---@param threat_caster_hint userdata|nil specific threat, if known
 ---@param filter_fn fun(esc_dir:userdata, landing:userdata):boolean|nil
+---@param danger_fn fun(me:userdata, pos:userdata):number|nil ledger L-026:
+---       the danger score to rank with; nil = Escape.DangerAtPos (as before).
 ---@return userdata|nil escape_dir (unit vector)
 ---@return userdata|nil landing
 function Escape.PickDir(me, me_pos, toward_threat, push_distance,
-                        threat_caster_hint, filter_fn)
+                        threat_caster_hint, filter_fn, danger_fn)
     if not me or not me_pos or not toward_threat or not push_distance then
         return nil, nil
     end
@@ -377,7 +472,8 @@ function Escape.PickDir(me, me_pos, toward_threat, push_distance,
     -- candidate). Drops the no-hint path from ~21 to ~8 DangerAtPos scans for
     -- 7 candidates; threat-hint path is bit-identical (it returns no d_land,
     -- so ranking there still uses a direct DangerAtPos scan, as before).
-    local danger_now = Escape.DangerAtPos(me, me_pos)
+    local danger = danger_fn or Escape.DangerAtPos
+    local danger_now = danger(me, me_pos)
     local best_dir, best_landing, best_danger
     for _, deg in ipairs({ 0, -35, 35, -65, 65, -90, 90 }) do
         local rad = math.rad(deg)
@@ -387,9 +483,9 @@ function Escape.PickDir(me, me_pos, toward_threat, push_distance,
         local esc_dir = Vector(-rx, -ry, 0)
         local landing = me_pos + esc_dir * push_distance
         local safe, d_land = Escape.SafePushDestination(me, landing,
-                                                         threat_caster_hint, danger_now)
+                                                         threat_caster_hint, danger_now, danger_fn)
         if safe and (not filter_fn or filter_fn(esc_dir, landing)) then
-            local dng = d_land or Escape.DangerAtPos(me, landing)
+            local dng = d_land or danger(me, landing)
             if not best_danger or dng < best_danger then
                 best_danger, best_dir, best_landing = dng, esc_dir, landing
             end
@@ -410,9 +506,12 @@ end
 ---@param me userdata defender entity
 ---@param threat_caster userdata|nil specific threat, if known
 ---@param push_distance number how far the save moves the defender
+---@param threat_pos userdata|nil v0.5.130: predicted threat position
+---@param danger_fn fun(me:userdata, pos:userdata):number|nil ledger L-026:
+---       handed to PickDir; nil = Escape.DangerAtPos (as before).
 ---@return userdata|nil escape_dir
 ---@return userdata|nil landing
-function Escape.ComputeSafeDest(me, threat_caster, push_distance, threat_pos)
+function Escape.ComputeSafeDest(me, threat_caster, push_distance, threat_pos, danger_fn)
     if not me or not push_distance then return nil, nil end
     local me_pos = Entity.GetAbsOrigin(me)
     if not me_pos then return nil, nil end
@@ -449,7 +548,7 @@ function Escape.ComputeSafeDest(me, threat_caster, push_distance, threat_pos)
     end
     if not toward then return nil, nil end
     local escape_dir = Escape.PickDir(me, me_pos, toward, push_distance,
-                                      threat_caster)
+                                      threat_caster, nil, danger_fn)
     if not escape_dir then return nil, nil end
     local landing = me_pos + escape_dir * push_distance
     return escape_dir, landing
@@ -466,6 +565,7 @@ end
 ---@field item_get          fun(me:userdata, item_name:string):userdata|nil  @NPCLib.item adapter
 ---@field item_ready        fun(me:userdata, item_name:string):boolean       @NPCLib.item_ready adapter
 ---@field on_self_cast      fun(item_name:string, me:userdata)|nil           @optional post-cast hook (Pike's pike_reissue stamp)
+---@field danger_fn         fun(me:userdata, pos:userdata):number|nil         @ledger L-026: TrySelfPush ranks landings with it; nil = DangerAtPos
 
 ---Shared self-push harness used by Pike + Force self-cast saves.
 ---Computes a danger-aware destination and either:
@@ -501,7 +601,8 @@ function Escape.TrySelfPush(me, intent, item, item_name, push_dist,
     if not (me and item and cfg) then return nil, false end
     local me_pos = Entity.GetAbsOrigin(me)
     if not me_pos then return nil, false end
-    local escape_dir, _ = Escape.ComputeSafeDest(me, threat_caster, push_dist, threat_pos)
+    local escape_dir, _ = Escape.ComputeSafeDest(me, threat_caster, push_dist, threat_pos,
+                                                 cfg.danger_fn)
     if not escape_dir then return nil, false end
     local away_pt = Vector(me_pos.x + escape_dir.x * 400,
                            me_pos.y + escape_dir.y * 400, me_pos.z)
@@ -883,6 +984,32 @@ function Escape.FogSnapshot(me, opts)
     return { t = t, heroes = heroes }
 end
 
+---SHADOW-AGED copy of a FogSnapshot (v0.1.409 build 1, TINKER_FOG_TRACKER_DESIGN.md):
+---same rows, same positions, ages re-read from the dtype-gated shadow tracker with the
+---same PROBE_MAX_AGE_S clamp as the live path above. Defined HERE, below the Vision
+---section banner, so the clamp constant is shared instead of duplicated. probable_radius
+---is deliberately NOT carried: FogProximityRisk recomputes radius from age (its own doc
+---says so) and nothing else consumes the shadow copy. The input snapshot is never
+---mutated. KEPT through the v0.1.410 flip's validation as a live self-check alongside
+---AgeShadow; deletion candidate after v0.1.410 validates.
+---@param snap table  a FogSnapshot return value
+---@return table      { t, heroes = { {entity, pos, age, visible} } }
+function Vision.ShadowAges(snap)
+    if not snap or not snap.heroes then return snap end
+    local heroes = {}
+    for i = 1, #snap.heroes do
+        local h = snap.heroes[i]
+        local age = 0
+        if not h.visible then
+            age = Vision.AgeShadow(h.entity) or 0
+            if age < 0 then age = 0 end
+            if age > PROBE_MAX_AGE_S then age = PROBE_MAX_AGE_S end
+        end
+        heroes[i] = { entity = h.entity, pos = h.pos, age = age, visible = h.visible }
+    end
+    return { t = snap.t, heroes = heroes }
+end
+
 ---Enumerate enemy heroes whose CURRENT possible position could be within
 ---`radius` of `pos`. Visible enemies always count (age = 0, probable_radius
 ---= 0). Fogged enemies count when (probable_radius + dist(last_pos, pos))
@@ -899,7 +1026,7 @@ end
 ---@param me userdata defender / advancer entity (team-membership lookup only)
 ---@param pos userdata position to score around
 ---@param radius number engagement radius (e.g. 800 for Pike landing risk)
----@param opts table|nil {max_ms=700, now=fn, snapshot=table}
+---@param opts table|nil {max_ms=700, now=fn, snapshot=table, age_cap=nil} a fogged row older than age_cap counts from its last-seen spot with a zero disc; nil = no cap
 ---@return integer visible_count
 ---@return integer fog_count
 ---@return table list of {entity, last_pos, age, probable_radius, visible}
@@ -920,7 +1047,7 @@ function Escape.NearbyEnemiesIncludingFog(me, pos, radius, opts)
                 }
             end
         else
-            if d <= h.probable_radius + radius then
+            if d <= ((opts.age_cap and (h.age or 0) > opts.age_cap) and 0 or h.probable_radius) + radius then
                 f_cnt = f_cnt + 1
                 out[#out + 1] = {
                     entity = h.entity, last_pos = h.pos,
@@ -1249,7 +1376,7 @@ end
 ---@param me userdata
 ---@param pos userdata position to evaluate (typically me's position or a candidate destination)
 ---@param eta_s number arrival horizon in seconds (gank-window)
----@param opts table|nil {max_ms=700, now=fn, snapshot=table}
+---@param opts table|nil {max_ms=700, now=fn, snapshot=table, age_cap=nil} a fogged row older than age_cap counts with age 0 (last-seen spot, no head start); nil = no cap
 ---@return table result {gankers={{entity, eta_seconds, dist, visibility, age}}, summary={count, soonest_eta, eta_s, max_ms}}
 function Escape.PossibleGankers(me, pos, eta_s, opts)
     if not (me and pos and eta_s) then
@@ -1268,7 +1395,7 @@ function Escape.PossibleGankers(me, pos, eta_s, opts)
         if h.visible then
             time_to_reach = d / max_ms
         else
-            time_to_reach = d / max_ms - h.age
+            time_to_reach = d / max_ms - ((opts.age_cap and (h.age or 0) > opts.age_cap) and 0 or h.age)
             if time_to_reach < 0 then time_to_reach = 0 end
         end
         if time_to_reach <= eta_s then
@@ -1548,11 +1675,12 @@ end
 ---strict worst case instead of a distribution. Returns math.huge on an empty
 ---snapshot so "no enemies" is distinguishable from "enemy at 0u".
 ---
----Deliberately carries NO age_cap gate, unlike the risk kernel at :897: the
----kernel drops a stale ghost because it refuses to SCORE it, but an
----instrument that drops the same ghost logs ne=inf next to r1=0.00 and the
----calibration hole this field exists to fill reopens. It reports geometry,
----the kernel decides what geometry is worth.
+---The DEFAULT (opts.age_cap nil) carries no age gate. That was written when Vision
+---never stamped and every fogged row read age 0; the v0.1.410 flip made ages real and
+---the uncapped shrink zeroed ne= from stale ghosts (p50 1400 -> 0, g404/g405), so
+---v0.1.412 added opts.age_cap and Tinker's ne= caller now opts INTO the kernel's drop
+---rule (K.FOG_AGE_CAP), restoring kernel-agreement (tests D4/D5). A dropped-everything
+---snapshot still returns math.huge, the pre-existing "no enemies" sentinel.
 ---
 ---Component math on .x/.y, never pt:Distance2D: pt crosses the hero->lib
 ---boundary and callers pass plain {x,y} tables as well as engine Vectors
@@ -1566,10 +1694,17 @@ function Escape.NearestEnemyEdge(snap, pt, opts)
     local hs = snap and snap.heroes
     if not (hs and pt) then return math.huge end
     local fog_ms = (opts and opts.fog_ms) or 550
+    -- v0.1.412 opts.age_cap (nil = the old uncapped behaviour, back-compatible): the
+    -- v0.1.410 flip made h.age REAL, and the uncapped shrink then zeroed the edge for any
+    -- ghost older than ~ d / fog_ms: g404/g405 measured the ne= field's p50 collapsing
+    -- from ~1400 to 0, i.e. the commit-risk payload read a phantom enemy at touch range on
+    -- most commits. With a cap, a ghost STALER than age_cap stops pricing entirely (the
+    -- same rule as FogProximityRisk's kernel drop); the fresh-fog shrink is unchanged.
+    local age_cap = opts and opts.age_cap
     local best = math.huge
     for i = 1, #hs do
         local h = hs[i]
-        if h and h.pos then
+        if h and h.pos and not (age_cap and not h.visible and (h.age or 0) > age_cap) then
             local dx, dy = (h.pos.x or 0) - (pt.x or 0), (h.pos.y or 0) - (pt.y or 0)
             local edge = math.sqrt(dx * dx + dy * dy)
             if not h.visible then

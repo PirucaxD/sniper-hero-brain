@@ -1,5 +1,5 @@
 #!/usr/bin/env lua
--- tools/verify_scenarios.lua — verify expected brain behaviors after a demo.
+-- tools/verify_scenarios.lua - verify expected brain behaviors after a demo.
 --
 -- Workflow:
 --   1. User runs a specific demo scenario (e.g., 1v1 vs Bara charging Sniper)
@@ -12,7 +12,7 @@
 -- expected log signature here. Future demos that don't produce that
 -- signature fail loudly.
 --
--- This is NOT a game-side test runner — Umbrella doesn't expose one. The
+-- This is NOT a game-side test runner - Umbrella doesn't expose one. The
 -- workflow assumes a human plays the scenario; the tool just verifies the
 -- log afterward.
 

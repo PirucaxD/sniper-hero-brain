@@ -11,6 +11,10 @@
 ---OnEntityHurt later fires we'll prefer it from then on.
 ---
 ---Wiring: hero/bootstrap script calls `Damage.Wire(callbacks)` once.
+---
+---`Damage.InFlight(unit, horizon, opts)` (14 Dec 2026, Bex.lua v0.6.0,
+---ledger L-041): the raw health the attacks now in the air at `unit` take
+---off when they land within `horizon` seconds, from lib/projectiles.
 
 local Damage = {}
 
@@ -188,6 +192,66 @@ function Damage.Kills(target, components, extra_hp)
     local removed = Damage.MitigatedToRawHP(target, components)
     local hp = (Entity.GetHealth and Entity.GetHealth(target)) or 0
     return removed >= (hp + (extra_hp or 0)), removed, hp
+end
+
+----------------------------------------------------------------------------
+-- damage in the air (ledger L-041)
+----------------------------------------------------------------------------
+
+local proj_tried = false   -- InFlight tried require("lib.projectiles") once
+
+---lib/projectiles as it is loaded now (a brain that loads again gets its new
+---table), else required once.
+local function projectiles_module()
+    local loaded = package and package.loaded and package.loaded["lib.projectiles"]
+    if type(loaded) == "table" then return loaded end
+    if proj_tried then return nil end
+    proj_tried = true
+    local ok, mod = pcall(require, "lib.projectiles")
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
+---Raw health the attacks now flying at `unit` take off when they land
+---within `horizon` seconds, and how many they are. For each record of
+---lib/projectiles' `Incoming(unit, { attacks = true })` with a source and a
+---landing time (`Eta`) inside the horizon: `NPC.GetTrueDamage(source)` (the
+---minimum attack damage plus bonus damage), summed and passed through
+---`MitigatedToRawHP` as physical damage. Crits, cleave and attack modifiers
+---are not counted. An attack whose source was not seen at its launch has no
+---landing time and is not counted.
+---@param unit userdata
+---@param horizon number seconds
+---@param opts table|nil { projectiles = the lib/projectiles module (else the loaded one),
+---                        now = seconds (else that module's clock) }
+---@return number rawHp
+---@return integer count
+function Damage.InFlight(unit, horizon, opts)
+    if not unit or type(horizon) ~= "number" then return 0, 0 end
+    opts = opts or {}
+    local P = opts.projectiles
+    if P == nil then P = projectiles_module() end
+    if type(P) ~= "table" or type(P.Incoming) ~= "function" or type(P.Eta) ~= "function" then return 0, 0 end
+    local okl, list = pcall(P.Incoming, unit, { attacks = true })
+    if not okl or type(list) ~= "table" then return 0, 0 end
+    local okp, pos = pcall(Entity.GetAbsOrigin, unit)
+    if not okp then pos = nil end
+    local sum, n = 0, 0
+    for i = 1, #list do
+        local r = list[i]
+        if r.source ~= nil then
+            local oke, eta = pcall(P.Eta, r, opts.now, pos)
+            if oke and type(eta) == "number" and eta <= horizon then
+                local okd, d = pcall(NPC.GetTrueDamage, r.source)
+                if okd and type(d) == "number" and d > 0 then
+                    sum = sum + d
+                    n = n + 1
+                end
+            end
+        end
+    end
+    if n == 0 then return 0, 0 end
+    return Damage.MitigatedToRawHP(unit, { physical = sum }), n
 end
 
 ----------------------------------------------------------------------------

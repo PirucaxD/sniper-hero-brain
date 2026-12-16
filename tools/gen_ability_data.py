@@ -445,5 +445,21 @@ def main():
           % (os.path.normpath(OUT), len(entries), len(text)))
 
 
+def cli(argv=None):
+    """v0.3.0 (plan phase 1): the input folder and the output file as
+    arguments. The defaults are the values above, so a bare
+    `python tools/gen_ability_data.py` on a Windows PC with UCZone installed does what it always did."""
+    import argparse
+    global KV_DIR, OUT
+    ap = argparse.ArgumentParser(description="Generate lib/ability_data.lua from the game's KV JSON (npc_abilities.json).")
+    ap.add_argument("--kv-dir", default=KV_DIR,
+                    help="folder with the KV JSON files (default: %(default)s)")
+    ap.add_argument("--out", default=os.path.normpath(OUT),
+                    help="the Lua file to write (default: %(default)s)")
+    a = ap.parse_args(argv)
+    KV_DIR, OUT = a.kv_dir, a.out
+
+
 if __name__ == "__main__":
+    cli()
     main()

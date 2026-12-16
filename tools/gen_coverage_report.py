@@ -7,6 +7,15 @@
 # Re-run after each batch of catalog work to verify progress:
 #   python tools/gen_coverage_report.py
 #
+# Options (Bex v0.3.3, ledger L-025; without them it runs as before):
+#   --kv DIR      the folder with npc_heroes.json and npc_abilities.json
+#                 (or the environment variable DOTA_KV_DIR); default the
+#                 Umbrella install path below. In the project the 7.42a
+#                 files are in "game_data/" (not shipped: copy UCZone's assets/data there).
+#   --anim FILE   the Lua file whose Anim.RegisterMap calls are read,
+#                 relative to the project root; default Sniper/Sniper.lua.
+#                 lib/anim_maps.lua (the shared maps, [AB[n]] keys) works.
+#
 # Outputs:
 #   COVERAGE_REPORT.md  - human-readable summary, gap lists, action items
 #   COVERAGE_DATA.csv   - machine-readable per-(hero, ability) matrix
@@ -38,6 +47,25 @@ ROOT = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), ".."))
 THREAT_DATA_LUA = os.path.join(ROOT, "lib", "threat_data.lua")
 SNIPER_LUA = os.path.join(ROOT, "Sniper", "Sniper.lua")
+
+
+def _option(name):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return None
+
+
+if _option("--kv"):
+    # A relative --kv is read from the project root, like --anim.
+    KV_DIR = os.path.join(ROOT, _option("--kv"))
+    KV_LABEL = _option("--kv").replace(os.sep, "/")
+else:
+    KV_DIR = os.environ.get("DOTA_KV_DIR") or KV_DIR
+    KV_LABEL = KV_DIR
+if _option("--anim"):
+    SNIPER_LUA = os.path.join(ROOT, _option("--anim"))
 REPORT_MD = os.path.join(ROOT, "COVERAGE_REPORT.md")
 DATA_CSV = os.path.join(ROOT, "COVERAGE_DATA.csv")
 
@@ -188,6 +216,40 @@ def find_table_block(content, table_name):
 _KEY_PATTERN = re.compile(r'(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=')
 
 
+# Ledger L-035 (13 Dec 2026): rows threat_data.lua adds by code after a table.
+# The file mirrors keys with loops of the form
+#   for _, t in pairs(ThreatData) do
+#       if type(t) == "table" and t.SRC ~= nil then
+#           t.DST = t.SRC
+#       end
+#   end
+# (the bare modifier_pudge_dismember, copied from _pull). The loop runs where it
+# stands, so it reaches only the tables defined above it.
+_MIRROR_LOOP = re.compile(
+    r'for\s+_\s*,\s*t\s+in\s+pairs\(ThreatData\)\s+do\s+'
+    r'if\s+type\(t\)\s*==\s*"table"\s+and\s+t\.([A-Za-z_][A-Za-z0-9_]*)\s*~=\s*nil\s+then\s+'
+    r't\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*t\.\1\s+end\s+end')
+
+
+def find_mirrors(content):
+    """Return [(src, dst, position)] for each mirror loop in threat_data.lua."""
+    return [(m.group(1), m.group(2), m.start()) for m in _MIRROR_LOOP.finditer(content)]
+
+
+def apply_mirrors(content, table_name, keys, mirrors):
+    """Add the keys the mirror loops copy into `table_name`, when the table is
+    defined above the loop and holds the source key. Returns the added keys."""
+    m = re.search(r"ThreatData\." + re.escape(table_name) + r"\s*=\s*\{", content)
+    if not m:
+        return []
+    added = []
+    for src, dst, pos in mirrors:
+        if m.start() < pos and src in keys and dst not in keys:
+            keys.add(dst)
+            added.append(dst)
+    return added
+
+
 def extract_top_level_keys(block):
     """Return list of top-level keys (depth 0) defined as `key = ...`
     inside a Lua table block. Skips keys inside nested tables and
@@ -274,7 +336,7 @@ def extract_top_level_keys(block):
 _REGMAP_HEADER = re.compile(
     r'Anim\.RegisterMap\("(npc_dota_hero_[A-Za-z0-9_]+)"\s*,\s*\{')
 _ANIM_ENTRY = re.compile(
-    r'\[AB(\d+)\]\s*=\s*\{\s*'
+    r'\[(?:AB\[?(\d+)\]?|ACT\.[A-Z_0-9]+)\]\s*=\s*\{\s*'
     r'ability\s*=\s*"([^"]+)"\s*,\s*'
     r'role\s*=\s*"([^"]+)"'
     r'(?:\s*,\s*instant_target\s*=\s*(true|false))?'
@@ -301,7 +363,7 @@ def parse_anim_registry(content):
         entries = []
         for em in _ANIM_ENTRY.finditer(block):
             entries.append({
-                "slot": int(em.group(1)),
+                "slot": int(em.group(1)) if em.group(1) else 0,   # 0: an ACT.* key (L-018)
                 "ability": em.group(2),
                 "role": em.group(3),
                 "instant_target": em.group(4) == "true",
@@ -394,10 +456,13 @@ def main():
 
     # Parse catalog tables
     catalog = {}  # table_name -> set of keys
+    mirrors = find_mirrors(td_content)
+    mirrored = 0
     for tbl_name, _kind in CATALOG_TABLES:
         block = find_table_block(td_content, tbl_name)
         keys = extract_top_level_keys(block) if block else []
         catalog[tbl_name] = set(keys)
+        mirrored += len(apply_mirrors(td_content, tbl_name, catalog[tbl_name], mirrors))
 
     # Parse Sniper anim catalog
     anim_catalog = parse_anim_registry(sniper_content)
@@ -482,15 +547,16 @@ def main():
 
     # ---- Emit Markdown ----
     out = []
-    out.append("# Sniper brain - threat catalog coverage report\n")
-    out.append("_Generated by `tools/gen_coverage_report.py` on {}._\n".format(
-        date.today().isoformat()))
+    anim_rel = os.path.relpath(SNIPER_LUA, ROOT).replace(os.sep, "/")
+    out.append("# Threat catalog coverage report\n")
+    out.append("_Generated by `tools/gen_coverage_report.py` on {}. Game files: `{}`. "
+               "Animation maps: `{}`._\n".format(date.today().isoformat(), KV_LABEL, anim_rel))
     out.append("Re-run after every catalog batch to track progress.\n")
 
     out.append("\n## Summary\n")
     out.append("| Metric | Count | % |")
     out.append("|---|---|---|")
-    out.append("| Heroes in 7.41C (`npc_heroes.json`) | {} | 100% |".format(total_heroes))
+    out.append("| Heroes in `npc_heroes.json` | {} | 100% |".format(total_heroes))
     out.append("| Heroes with anim RegisterMap entries | {} | {:.0f}% |".format(
         heroes_with_anim, 100.0 * heroes_with_anim / total_heroes))
     out.append("| Heroes with **any** catalog entry | {} | {:.0f}% |".format(
@@ -503,9 +569,31 @@ def main():
         len(catalog["ABILITY_TO_THREAT"])))
     out.append("| THREAT_CATEGORY entries | {} | - |".format(
         len(catalog["THREAT_CATEGORY"])))
+    # L-025: the T1 counts (FEATURE_RESEARCH.md T1; filed by L-020 to L-024).
+    # THREAT_PROFILE's keys are ["modifier_x"], one row per line.
+    prof_block = find_table_block(td_content, "THREAT_PROFILE") or ""
+    prof_keys = set(re.findall(r'(?m)^\s*\["([^"]+)"\]\s*=', prof_block))
+    apply_mirrors(td_content, "THREAT_PROFILE", prof_keys, mirrors)
+    rows = catalog["THREATS_ON_SELF"]
+    for label, have in (("category", catalog["THREAT_CATEGORY"]),
+                        ("severity", catalog["THREAT_SEVERITY"]),
+                        ("profile", prof_keys)):
+        miss = sorted(rows - have)
+        out.append("| THREATS_ON_SELF rows without a {} | {} | {} |".format(
+            label, len(miss), ", ".join("`{}`".format(m) for m in miss) or "-"))
     out.append("| `(verify)` flags in threat_data.lua | {} | - |".format(verify_count))
     out.append("| `instant_target` flagged anim entries | {} | - |".format(
         instant_target_count))
+    a2t_block = find_table_block(td_content, "ABILITY_TO_THREAT") or ""
+    a2t_nil = len(re.findall(r'(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*nil\b', a2t_block))
+    out.append("\nThe counts are the rows written in the tables plus the rows "
+               "threat_data.lua copies by code after them ({}, into {} of these "
+               "tables; ledger L-035), so the THREATS_ON_SELF and THREAT_CATEGORY "
+               "counts are what Lua sees. ABILITY_TO_THREAT counts {} rows written "
+               "as `= nil` (abilities known to need no answer), which Lua does not "
+               "keep: Lua sees {}.".format(
+                   ", ".join("`{}` from `{}`".format(d, s) for s, d, _ in mirrors) or "none",
+                   mirrored, a2t_nil, len(catalog["ABILITY_TO_THREAT"]) - a2t_nil))
 
     # Heroes with zero coverage
     zero_heroes = sorted(
@@ -514,7 +602,7 @@ def main():
         key=lambda h: h["short"]
     )
     out.append("\n## Heroes with zero catalog coverage ({})\n".format(len(zero_heroes)))
-    out.append("Each hero has no entry in either Sniper.lua's anim catalog "
+    out.append("Each hero has no entry in either the anim catalog (`" + anim_rel + "`) "
                "or any threat_data.lua table. Listed alphabetically with "
                "their threat-relevant abilities (UNIT_TARGET / POINT_AOE / "
                "skill-shots, excluding passives and self-buffs).\n")
@@ -553,7 +641,7 @@ def main():
 
     # Anim entries missing instant_target candidates
     out.append("\n## Anim entries missing `instant_target` candidates\n")
-    out.append("Entries in Sniper.lua RegisterMap that are UNIT_TARGET "
+    out.append("Entries in `" + anim_rel + "` RegisterMap calls that are UNIT_TARGET "
                "(per KV) and don't have `instant_target = true`. The flag "
                "bypasses lib/anim.lua's facing gate for abilities where the "
                "caster doesn't aim. NOT all of these need it (some abilities "
@@ -600,7 +688,7 @@ def main():
                "Pick a batch (5-15 heroes per commit), open Liquipedia, "
                "categorize each active-threat ability into the existing "
                "10 categories, add entries to `lib/threat_data.lua` + "
-               "`Sniper/Sniper.lua` anim catalog.")
+               "the anim catalog (`" + anim_rel + "`).")
     out.append("- **Partial-coverage heroes**: medium-impact. Often "
                "newer abilities (facets, shard/scepter grants) or "
                "talents missed in earlier passes.")

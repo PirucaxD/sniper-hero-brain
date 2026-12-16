@@ -26,6 +26,21 @@
 #                                   ult_burst, everything else SKIP
 #   5. emit                       - Anim.RegisterMap blocks, alphabetical
 #
+# Options (ledger L-036, 13 Dec 2026; without them it runs as before):
+#   --kv-dir DIR      the folder with npc_heroes.json and npc_abilities.json
+#                     (relative: from the project root); default the Umbrella
+#                     path below. The 7.42a files are in "game_data/" (not shipped: copy UCZone's assets/data there).
+#   --out FILE        where the scratch Lua goes (relative: from the project
+#                     root); default tools/_anim_maps_generated.lua.
+#   --kv-activities   key each row on its spell's AbilityCastAnimation in the
+#                     game files, not on the slot rule of step 2: cast slot n
+#                     -> [AB[n]], any other activity -> [ACT.NAME] (the keys
+#                     lib/anim_maps.lua uses; ACT_DOTA_ dropped from the name).
+#                     A spell whose files say ACT_INVALID, or name no activity,
+#                     keeps the slot rule's key with a comment. The run prints
+#                     every row where the two keys differ, and the ACT names
+#                     the output uses.
+#
 # CURATED_ROLES below is the single source of truth for threat roles. It was
 # seeded by joining lib/threat_data.lua's ABILITY_TO_THREAT (ability -> mod)
 # with THREATS_ON_SELF (mod -> role). Entries flagged (seed-unjoined) had no
@@ -35,10 +50,31 @@
 import json
 import os
 import re
+import sys
 
 KV_DIR = r"C:\Umbrella\assets\data"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    "_anim_maps_generated.lua")
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+
+def _option(name):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return None
+
+
+def _from_root(path):
+    return path if os.path.isabs(path) else os.path.join(ROOT, path)
+
+
+if _option("--kv-dir"):
+    KV_DIR = _from_root(_option("--kv-dir"))
+if _option("--out"):
+    OUT = _from_root(_option("--out"))
+KV_ACTIVITIES = "--kv-activities" in sys.argv
 # The hand-written register_anim_maps() in Sniper.lua is itself a curated,
 # field-tested ability->anim-role source. We parse it as the highest-priority
 # seed so the generated output is a strict SUPERSET (no regressions).
@@ -326,6 +362,29 @@ def derive_slots(ability_list, abil):
     return slots
 
 
+_CAST_SLOT = re.compile(r"^ACT_DOTA_CAST_ABILITY_(\d)$")
+
+
+def slot_key(slot):
+    """'AB3' -> 'AB[3]' (lib/anim_maps.lua's form)."""
+    return "AB[%s]" % slot[2:]
+
+
+def kv_key(name, abil, slot):
+    """L-036: the row's key from the game files' AbilityCastAnimation, in
+    lib/anim_maps.lua's form, and a note when it falls back to the slot rule."""
+    e = abil.get(name)
+    act = e.get("AbilityCastAnimation") if isinstance(e, dict) else None
+    m = _CAST_SLOT.match(act or "")
+    if m:
+        return "AB[%s]" % m.group(1), None
+    if act and act != "ACT_INVALID" and act.startswith("ACT_DOTA_"):
+        return "ACT.%s" % act[len("ACT_DOTA_"):], None
+    if act == "ACT_INVALID":
+        return slot_key(slot), "KV: ACT_INVALID, slot rule kept"
+    return slot_key(slot), "no KV activity, slot rule kept"
+
+
 # ---------------------------------------------------------------------------
 # Step 3/4 - threat classification + anim-role resolution
 # ---------------------------------------------------------------------------
@@ -474,21 +533,44 @@ HEADER = """-- _anim_maps_generated.lua - SCRATCH OUTPUT, for review only.
 -- blocks into Sniper.lua's register_anim_maps() by hand. Re-run the generator
 -- after a patch instead of hand-editing.
 """
+HEADER_KV = """-- --kv-activities (ledger L-036): each key is the spell's AbilityCastAnimation in
+-- the game files, in lib/anim_maps.lua's form ([AB[n]] for cast slot n, [ACT.NAME]
+-- for any other activity); a comment marks a row that kept the slot rule.
+"""
 
 
-def emit(results):
-    out = [HEADER, ""]
+def emit(results, abil=None):
+    out = [HEADER + (HEADER_KV if KV_ACTIVITIES else ""), ""]
     for hero_key, rows in results:
         out.append("    -- %s" % hero_short(hero_key))
         out.append('    Anim.RegisterMap("%s", {' % hero_key)
         for slot, ability, ar, seed in rows:
+            key, note = (kv_key(ability, abil, slot) if KV_ACTIVITIES else (slot, None))
             line = '        [%s] = { ability = "%s", role = "%s" },' % (
-                slot, ability, ar)
+                key, ability, ar)
+            notes = []
             if seed == "draft":
-                line += "  -- (draft)"
+                notes.append("(draft)")
+            if note:
+                notes.append(note)
+            if notes:
+                line += "  -- " + "; ".join(notes)
             out.append(line)
         out.append("    })")
     return "\n".join(out) + "\n"
+
+
+def kv_differences(results, abil):
+    """[(hero, ability, slot rule key, KV key or note)] where they differ."""
+    diffs, acts = [], set()
+    for hero_key, rows in results:
+        for slot, ability, ar, seed in rows:
+            key, note = kv_key(ability, abil, slot)
+            if key.startswith("ACT."):
+                acts.add(key[4:])
+            if key != slot_key(slot) or note:
+                diffs.append((hero_short(hero_key), ability, slot_key(slot), note or key))
+    return diffs, sorted(acts)
 
 
 def main():
@@ -501,7 +583,7 @@ def main():
 
     results, unresolved, high_slots = build()
 
-    text = emit(results)
+    text = emit(results, abil)
     with open(os.path.normpath(OUT), "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
@@ -516,6 +598,14 @@ def main():
     n_join = sum(1 for _, rows in results for r in rows
                  if r[3] == "threat-join")
     n_draft = sum(1 for _, rows in results for r in rows if r[3] == "draft")
+
+    # L-036: printed before the regression check, which can stop the run.
+    if KV_ACTIVITIES:
+        diffs, acts = kv_differences(results, abil)
+        print("rows where the game files' activity differs from the slot rule: %d" % len(diffs))
+        for h, ab, old, new in diffs:
+            print("  %-22s %-40s %-7s -> %s" % (h, ab, old, new))
+        print("ACT names the output uses: %s" % (", ".join(acts) or "none"))
 
     # regression check: current register_anim_maps() abilities MINUS
     # regenerated output abilities MUST be empty.

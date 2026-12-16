@@ -316,6 +316,10 @@ SAVE_GEOMETRY = '''
 ItemData.SAVE_GEOMETRY = {
     item_force_staff        = { kind = "displacement",   self_push = 600, enemy_push = 600, push_time = 0.5, cast_range = 550, enemy_cast_range = 850, cooldown = 19, shared_cd = "force" },
     item_hurricane_pike     = { kind = "displacement",   self_push = 600, enemy_push = 425, push_time = 0.5, cast_range = 650, enemy_cast_range = 425, cooldown = 19, shared_cd = "force" },
+    -- v0.3.0 (Bex plan phase 1, ledger L-004): patch 7.42's Force Staff upgrade (Force Staff +
+    -- Phylactery). items.json 7.42a: push_length 600, push_time 0.5, AbilityCastRange 550,
+    -- enemy_cast_range 850, AbilityCooldown 19. It shares Force Staff's cooldown in the game.
+    item_caduceus           = { kind = "displacement",   self_push = 600, enemy_push = 600, push_time = 0.5, cast_range = 550, enemy_cast_range = 850, cooldown = 19, shared_cd = "force" },
     item_cyclone            = { kind = "invuln_cyclone", cyclone = 2.5, cast_range = 550, cooldown = 23, shared_cd = "cyclone" },
     item_wind_waker         = { kind = "invuln_cyclone", cyclone = 2.5, cast_range = 550, cooldown = 19, shared_cd = "cyclone", tornado_speed = 300, can_move = true },
     item_lotus_orb          = { kind = "reflect",        active_duration = 5, cast_range = 900, cooldown = 15 },
@@ -331,8 +335,8 @@ ItemData.SAVE_GEOMETRY = {
     item_manta              = { kind = "dispel_invuln",  invuln = 0.1, illusions = 2, cooldown = 34 },
     item_sphere             = { kind = "spell_block",    damage_absorb = 300, absorb_duration = 10, cast_range = 700, cooldown = 14 },
     item_crimson_guard      = { kind = "damage_block",   duration = 7, block_active = 70, block_chance_active = 100, cast_range = 1200, cooldown = 40 },
-    item_pipe               = { kind = "magic_barrier",  barrier = 425, barrier_duration = 8, cast_range = 1200, cooldown = 60 },
-    item_satanic            = { kind = "lifesteal_dispel", unholy_duration = 6, lifesteal_pct = 175, cooldown = 30 },
+    item_pipe               = { kind = "magic_barrier",  barrier = 425, barrier_duration = 8, cast_range = 1200, cooldown = 50 },   -- 7.42a: 50 (was 60; L-004)
+    item_satanic            = { kind = "lifesteal_dispel", unholy_duration = 6, lifesteal_pct = 175, cooldown = 40 }, -- 7.42a: 40 (was 30; L-004)
     item_solar_crest        = { kind = "armor_buff",     absorb = 350, duration = 7, cast_range = 1000, cooldown = 16 },
 }
 '''
@@ -473,5 +477,21 @@ def main():
           % (os.path.normpath(OUT), len(entries), len(tiers), len(text)))
 
 
+def cli(argv=None):
+    """v0.3.0 (plan phase 1): the input folder and the output file as
+    arguments. The defaults are the values above, so a bare
+    `python tools/gen_item_data.py` on a Windows PC with UCZone installed does what it always did."""
+    import argparse
+    global KV_DIR, OUT
+    ap = argparse.ArgumentParser(description="Generate lib/item_data.lua from the game's KV JSON (items.json and neutral_items.json).")
+    ap.add_argument("--kv-dir", default=KV_DIR,
+                    help="folder with the KV JSON files (default: %(default)s)")
+    ap.add_argument("--out", default=os.path.normpath(OUT),
+                    help="the Lua file to write (default: %(default)s)")
+    a = ap.parse_args(argv)
+    KV_DIR, OUT = a.kv_dir, a.out
+
+
 if __name__ == "__main__":
+    cli()
     main()

@@ -146,6 +146,7 @@ ThreatData.SAVE_KIND = {
     -- Displacement items
     item_hurricane_pike     = { "displacement_far", "displacement_perp" },
     item_force_staff        = { "displacement_far", "displacement_perp" },
+    item_caduceus           = { "displacement_far", "displacement_perp" },  -- Bex v0.3.1 (L-012): Force Staff's push (7.42), shared cooldown
     item_blink              = { "displacement_blink" },
     item_swift_blink        = { "displacement_blink" },
     item_arcane_blink       = { "displacement_blink" },
@@ -616,6 +617,101 @@ ThreatData.THREAT_PROFILE = {
         note="CONFLICT: none. KV dt=nil (no-damage => damage_type=none, school=magical), enemies_yes=>pierces true (Liquipedia 'pierces debuff immunity condition..." },
     ["modifier_witch_doctor_maledict"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", primary_harm="damage", timing="post_apply", debuff_sticks_to_self=true, lotus_reflectable=false, severity="survivable",
         note="CONFLICT: none. KV magical / enemies_no / disp=no / behavior aoe+point all match Liquipedia (magical damage, no BKB pierce, undispellable, AoE cast..." },
+    -- Bex v0.3.3 (ledger L-017, FEATURE_RESEARCH.md T8): Bex & Bogg as an enemy. KV facts from
+    -- lib/ability_data (7.42a), modifier names from Bex's field tests 1-4 and Valve's text,
+    -- the rest from Bex's study (Bex and bogg/COMBO_PATTERN.md 3.1, ANIM_MAP.md).
+    ["modifier_bex_madness_debuff"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="strong", delivery="spell", primary_harm="disable", timing="post_apply", lotus_reflectable=false, severity="lethal", drop_kinds={"magic_immune"},
+        note="Bex's Madness, the Mad state when his meter is full: 2.5 s (3.5 with her talent), longer while swallowed (Valve). Silenced, muted, ignores orders, attacks the nearest unit, his allies and himself included; ends a channel or a teleport already running (Bex's study). KV bex_madness: enemies_no, dispellable yes_strong, breakable. Muted, so he cannot save himself once it lands: a strong dispel from someone else (Abaddon, Omniknight, Legion's Press the Attack) or Aeon Disk's own. magic_immune dropped: a BKB cast before it stops new Madness, but its dispel is basic and he cannot cast it while Mad." },
+    ["modifier_bex_cosmic_horrors_rooted"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="spell", positional=true, primary_harm="disable", timing="at_impact", blocks_forced_movement=true, severity="survivable", add_kinds={"dispel_basic", "dispel_strong"},
+        note="Cosmic Horrors (Q): a point area thrown up to 900 that lands 0.75 s after the 0.3 s cast point (impact_radius 275): root 1/1.5/2/2.5 s, 50-125 magical, 8 Madness, and a Horror that keeps hitting him. KV: magical, enemies_no, dispellable yes (basic). A root does not break a channel. Before impact: Eul's or Wind Waker, BKB, a step out of the 275; once rooted a basic dispel frees him, Blink does not work." },
+    ["modifier_bex_eldritch_grasp_latch"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", primary_harm="displacement", timing="post_apply", severity="survivable", add_kinds={"displacement_far", "displacement_blink"},
+        note="Eldritch Grasp (W), cast on an ally, a building or herself (the anchor): tentacles latch enemies within 425/475/525/575 of it, slowed 25-40%, 10-25 magical and 4 Madness a second, then 3 s later pulled to 150 from the anchor at 1,800 (60-150 magical, 14 Madness). KV: enemies_no, dispellable no. The latch breaks beyond latch_range (650-800) from the anchor, so a move of 225 or more out of the tentacles frees him: Force, Pike, Blink [GUESS from the value names, as Bex's study reads them]. magic_immune kept from the rule [GUESS: BKB ends a non-piercing latch]. The tether runs to the anchor, not to Bex, so it has no THREAT_TETHER_RANGE row." },
+    ["modifier_bex_engorge_victim"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="pre_cast", lotus_reflectable=false, severity="lethal",
+        note="Engorge (her ultimate's second spell, Mass form only): no target, 0.3 s cast point, every enemy within 350 of the rolling Bex is swallowed for 2 s (out of the world, invulnerable), takes 150/225/300 magical and 25 Madness, then is thrown 250 out (modifier_bex_howling_mass_ejection_knockback). KV: enemies_no, dispellable no. Nothing helps once inside, so the counters are for the cast point: Eul's or Wind Waker, BKB, a push or Blink out of 350. Seen on the enemy in Bex's field test 1." },
+    ["modifier_bex_howling_mass_victim"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="pre_cast", lotus_reflectable=false, severity="lethal",
+        note="Valve's text name for a swallowed hero ('Engorged! Out of world and invulnerable'). Not seen in a field log yet; filed exactly like modifier_bex_engorge_victim so either name is answered." },
+    -- Bex v0.3.3, ledger L-020 (plan 5.6, T1 batch 1): informational rows (no brain dispatches them when they land) take the lib's no-chain category kiting_slow and severity low.
+    ["modifier_beastmaster_axe_stack_counter"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="basic", delivery="spell", primary_harm="damage", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="Wild Axes' stack (KV beastmaster_wild_axes: point, magical, enemies_no, dispellable yes = basic; damage_amp 4-7% per stack for 10-13 s from Beastmaster and his units). The axes' own damage is the hit itself; this marker only amplifies what follows. Informational row (L-020)." },
+    ["modifier_drowranger_wave_of_silence_knockback"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="basic", delivery="projectile_line", primary_harm="displacement", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Gust's push (KV drow_ranger_wave_of_silence: point wave 900 long, 250 wide, speed 2000, cast point 0.25, enemies_no, dispellable yes; knockback 0.4-0.9 s up to 450). The 3-6 s silence is modifier_drowranger_wave_of_silence. Informational row (L-020)." },
+    ["modifier_lich_frostnova_slow"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="spell", targeted=true, primary_harm="damage", timing="post_apply", severity="survivable",
+        note="Frost Blast's slow (KV lich_frost_nova: unit_target + aoe 200, cast point 0.3, magical, enemies_no, dispellable yes; 80-200 damage, -25% move and -30..-60 attack speed). The damage has landed with the modifier. Informational row (L-020)." },
+    ["modifier_omniknight_degen_aura_effect"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="reactive", lotus_reflectable=false, severity="survivable",
+        note="Degen Aura's slow (KV omniknight_degen_aura: passive aura, radius 325, enemies_no; no dispel field = none, the aura puts it back). Out of the radius or spell immune ends it. Informational row (L-020)." },
+    -- Bex v0.3.3, ledger L-021 (plan 5.6, T1 batch 2): the last informational rows, Power Cogs, Techies (the Aghanim's Minefield Sign stays unfiled on purpose: see its RECOMMENDED_SAVES row), Torrent's severity.
+    ["modifier_rattletrap_cog_marker"] = { school="magical", damage_type="magical", pierces_spell_immunity=true, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="post_apply", lotus_reflectable=false, zone_outlasts_cyclone=true, severity="survivable", add_kinds={"invuln"},
+        note="Power Cogs' trap (KV rattletrap_power_cogs: no target, a ring of cogs 215 around Clockwerk for 5-8 s, magical, enemies_yes = pierces; no dispel field = none). The cogs outlast a cyclone; the row's author: Wind Waker and Eul's buy time, Force Staff and Pike push out, so invuln is added. Lina keeps her own chain for it (LINA_SAVE_OVERRIDES). L-021." },
+    ["modifier_rattletrap_cog_push"] = { school="magical", damage_type="magical", pierces_spell_immunity=true, dispellable="none", delivery="spell", positional=true, primary_harm="displacement", timing="post_apply", lotus_reflectable=false, zone_outlasts_cyclone=true, severity="survivable", add_kinds={"invuln"},
+        note="A cog's shock (KV rattletrap_power_cogs: push 300 over 0.7 s plus a mana burn, enemies_yes). Lands when the hero walks into a cog inside the ring; same answer as the trap marker. L-021." },
+    ["modifier_techies_land_mine_burn"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="spell", primary_harm="damage", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="Proximity Mines' burn (KV techies_land_mines: magical, enemies_no, dispellable yes; 4 s burn, magic resistance -12..-20%). It lands after the blast, so moving does not help; a dispel or spell immunity ends it. L-021." },
+    ["modifier_techies_mutually_assured_destruction"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", positional=true, primary_harm="damage", timing="pre_cast", lotus_reflectable=false, severity="survivable",
+        note="[VERIFY] the victim-side name. M.A.D. (KV techies_mutually_assured_destruction, innate: 1.5 s after his death, 400 radius, 50 + 30% of his max mana as magical damage, enemies_no). The harm is still to come when the mark lands: step out, Blink, or spell immunity. L-021." },
+    ["modifier_techies_sticky_bomb_slow"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="spell", targeted=true, primary_harm="damage", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="Sticky Bomb latched (KV techies_sticky_bomb: magical, enemies_no, dispellable yes; 25-55% slow, explodes in 350 after its countdown). It rides on the hero, so moving does not help; a dispel removes it, spell immunity blocks the blast. L-021." },
+    -- Bex v0.3.3, ledger L-022 (plan 5.6, T1 batch 3): rows Lina, Sniper and Bex dispatch when they land.
+    ["modifier_deathprophet_silence_debuff"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="basic", delivery="spell", primary_harm="disable", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="The silence as it lands (KV death_prophet_silence: point aoe 450, magical, enemies_no, dispellable yes; 3-6 s). The legacy key modifier_death_prophet_silence keeps the pre-impact profile for the cast animation; this one is the debuff on the hero, so a dispel or BKB's dispel ends it and moving does not. L-022." },
+    ["modifier_drowranger_wave_of_silence"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="basic", delivery="spell", primary_harm="disable", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="Gust's silence as it lands (KV drow_ranger_wave_of_silence: enemies_no, dispellable yes; silence 3-6 s). A dispel or BKB's dispel ends it. L-022." },
+    -- Bex v0.3.3, ledger L-023 (plan 5.6, T1 batch 4): the E3c sweep rows (no save field: Bex dispatches them, and a cast animation resolves the ones ABILITY_TO_THREAT names), first 11.
+    ["modifier_antimage_mana_void"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", targeted=true, primary_harm="damage", timing="pre_cast", severity="lethal",
+        note="Mana Void (KV antimage_mana_void: unit_target + aoe 400-500, cast point 0.3, magical, enemies_no; 1 damage per missing mana and a 0.3 s ministun). AbilityToCanonical finds no row for it (ABILITY_TO_THREAT leaves it out on purpose), so hero_value's kill-threat signal is unchanged. L-023." },
+    ["modifier_batrider_flamebreak"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="spell", positional=true, primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Flamebreak (KV batrider_flamebreak: point aoe 400, cast point 0.2, projectile 1700, magical, enemies_no, dispellable yes; 0.5 s stun, 250 push, 2-5 s burn). L-023." },
+    ["modifier_bounty_hunter_wind_walk"] = { school="physical", damage_type="physical", pierces_spell_immunity=false, dispellable="none", delivery="attack", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="[VERIFY] the name may be his own invisibility buff. Shadow Walk (KV bounty_hunter_wind_walk: his attack out of invisibility stuns 0.9-1.5 s). Delivered by an attack, so the physical answers count (Ghost, Crimson Guard, invisibility, a push away). L-023." },
+    ["modifier_centaur_hoof_stomp"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="strong", delivery="spell", positional=true, primary_harm="disable", timing="pre_cast", lotus_reflectable=false, severity="survivable",
+        note="Hoof Stomp (KV centaur_hoof_stomp: no target, radius 325, 0.5 s wind-up, magical, enemies_no, dispellable yes_strong; 1.6-2.2 s stun, 70-280 damage). Out of 325, invulnerable or spell immune before it lands. L-023." },
+    ["modifier_dawnbreaker_fire_wreath"] = { school="physical", damage_type="physical", pierces_spell_immunity=true, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="pre_cast", lotus_reflectable=false, severity="survivable",
+        note="Starbreaker (KV dawnbreaker_fire_wreath: cast point 0.1, 1.1 s, three swipes 300 around her then a smash 300 wide at 120 in front, physical, enemies_yes = pierces; smash stun 0.6-1.2 s). BKB does not stop it. L-023." },
+    ["modifier_drow_ranger_wave_of_silence"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="basic", delivery="projectile_line", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Gust before it lands (KV drow_ranger_wave_of_silence: wave 900 x 250 at 2000, cast point 0.25, enemies_no). The engine's names are modifier_drowranger_wave_of_silence(_knockback); this key is the one ABILITY_TO_THREAT names, so a cast animation resolves it. Filed like Death Prophet's legacy key. L-023." },
+    ["modifier_earthshaker_fissure"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="strong", delivery="projectile_line", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Fissure (KV earthshaker_fissure: point line, cast point 0.69, radius 225, magical, enemies_no, dispellable yes_strong; 1-1.6 s stun, 100-280 damage). The landed stun is modifier_earthshaker_fissure_stun. L-023." },
+    ["modifier_elder_titan_echo_stomp"] = { school="magical", damage_type="physical", pierces_spell_immunity=false, dispellable="strong", delivery="channel", positional=true, primary_harm="disable", timing="pre_cast", lotus_reflectable=false, severity="survivable",
+        note="Echo Stomp (KV elder_titan_echo_stomp: no target, channelled 1.7 s with cast point 0.4, radius 475, enemies_no, dispellable yes_strong; 0.2 s stun then a 2-4.4 s sleep). Lina, Sniper and Bex resolve it for his channel animation: out of 475, invulnerable, spell immune, or his channel broken. L-023." },
+    ["modifier_huskar_inner_fire"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="spell", positional=true, primary_harm="displacement", timing="pre_cast", lotus_reflectable=false, severity="survivable",
+        note="Inner Fire (KV huskar_inner_fire: no target, radius 500, cast point 0.35, magical, enemies_no, dispellable yes; push up to 400 over 1 s, disarm 1.5-3 s). L-023." },
+    ["modifier_invoker_deafening_blast"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="basic", delivery="projectile_line", primary_harm="displacement", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Deafening Blast (KV invoker_deafening_blast: point wave 1000 at 1100, 175-225 wide, cast point 0.05, magical, enemies_no, dispellable yes; push 1.1-1.9 s, disarm 1.5-5.5 s). L-023." },
+    ["modifier_kez_shodo_sai"] = { school="physical", damage_type="physical", pierces_spell_immunity=true, dispellable="none", delivery="attack", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="[VERIFY] the mechanics and the name (may be his own stance buff). Shodo Sai (KV kez_shodo_sai: a 1.5 s parry facing 180 degrees, then a strike with 125-200% crit and a 0.5-0.8 s stun, enemies_yes = pierces, dispellable yes_strong). Treated as a melee strike: the physical answers count, BKB does not. L-023." },
+    -- Bex v0.3.3, ledger L-024 (plan 5.6, T1 batch 5): the E3c sweep rows, last 10.
+    ["modifier_kunkka_ghostship"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="projectile_line", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Ghostship (KV kunkka_ghostship: a 2000 run at 650, 450 wide, cast point 0.3, magical, enemies_no; 1.2 s stun where it crashes, about 3.1 s after the cast). L-024." },
+    ["modifier_luna_lucent_beam"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="strong", delivery="spell", targeted=true, primary_harm="damage", timing="pre_cast", severity="survivable",
+        note="Lucent Beam (KV luna_lucent_beam: unit_target, cast point 0.4, magical, enemies_no, dispellable yes_strong; 75-300 damage, 0.6 s stun). L-024." },
+    ["modifier_monkey_king_boundless_strike"] = { school="physical", damage_type="physical", pierces_spell_immunity=false, dispellable="strong", delivery="projectile_line", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable", add_kinds={"magic_immune"},
+        note="Boundless Strike (KV monkey_king_boundless_strike: point line 1100 x 150, cast point 0.4, physical, enemies_no, dispellable yes_strong; 0.75-1.5 s stun and a 120-150% crit). Spell immunity stops the stun (enemies_no), so magic_immune is added. L-024." },
+    ["modifier_monkey_king_boundless_strike_stun"] = { school="physical", damage_type="physical", pierces_spell_immunity=false, dispellable="strong", delivery="projectile_line", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable", add_kinds={"magic_immune"},
+        note="The landed stun of Boundless Strike; filed like the key above (as Fissure's two keys are). L-024." },
+    ["modifier_primal_beast_rock_throw"] = { school="physical", damage_type="physical", pierces_spell_immunity=false, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable", add_kinds={"magic_immune"},
+        note="Rock Throw (KV primal_beast_rock_throw: point aoe 225, cast point 0.25, 0.65-1.75 s flight, physical, enemies_no; 1.4 s stun). Spell immunity stops the stun (enemies_no), so magic_immune is added. L-024." },
+    ["modifier_queenofpain_sonic_wave"] = { school="pure", damage_type="pure", pierces_spell_immunity=true, dispellable="none", delivery="projectile_line", primary_harm="damage", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Sonic Wave (KV queenofpain_sonic_wave: a cone wave 900 at 900, 100 to 450 wide, cast point 0.45, pure, enemies_yes = pierces; push 350 over 1.4 s). Sidestep, Blink or be invulnerable; spell immunity does not help. Profile severity survivable as Requiem's (an area ultimate), so hero_value's kill-threat signal is unchanged. L-024." },
+    ["modifier_skeleton_king_hellfire_blast"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="strong", delivery="projectile_homing", targeted=true, primary_harm="disable", timing="at_impact", severity="survivable", add_kinds={"invuln", "reflect_target"},
+        note="Hellfire Blast (KV skeleton_king_hellfire_blast: unit_target, projectile 1200, cast point 0.35, magical, enemies_no, dispellable yes_strong; 1.2-1.8 s stun, 2 s burn). Filed like Storm Bolt: a cyclone dodges the projectile and Lotus reflects it. L-024." },
+    ["modifier_snapfire_firesnap_cookie"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="strong", delivery="spell", positional=true, primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Firesnap Cookie (KV snapfire_firesnap_cookie: unit_target, cast point 0.2, the target hops 425 in about 0.5 s, magical, dispellable yes_strong; 1-2.2 s stun and 60-270 damage in 300 where it lands). L-024." },
+    ["modifier_visage_stone_form_self_cast"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable",
+        note="Stone Form (KV visage_stone_form_self_cast: a familiar's no-target spell, 0.55 s delay, radius 375, enemies_no; 0.8-1.2 s stun, 60-140 damage). L-024." },
+    ["modifier_warlock_rain_of_chaos"] = { school="magical", damage_type="none", pierces_spell_immunity=true, dispellable="none", delivery="spell", positional=true, primary_harm="disable", timing="pre_cast", lotus_reflectable=false, severity="survivable",
+        note="Chaotic Offering (KV warlock_rain_of_chaos: point aoe 600, cast point 0.5, 0.5 s delay, enemies_yes = pierces, dispellable yes_strong; 0.8 s stun). BKB does not stop it. L-024." },
+    -- Bex v0.6.2, ledger L-045 (plan 2, 4.6 step 2): Global Silence and Scythe of Vyse as they land, Earth Spike's landed stun, and three marks the field logs named (informational rows: no save counters them).
+    ["modifier_silencer_global_silence"] = { school="magical", damage_type="none", pierces_spell_immunity=true, dispellable="basic", delivery="spell", primary_harm="disable", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="Global Silence as it lands (KV silencer_global_silence: no target, every enemy hero, cast point 0.3, enemies_yes = pierces, dispellable yes; 4.5-6 s silence). Name seen in Bex's field test 8. Spell immunity does not stop it; a basic dispel ends it (Manta, Eul's, Wind Waker, BKB's dispel on cast). L-045." },
+    ["modifier_sheepstick_debuff"] = { school="magical", damage_type="none", pierces_spell_immunity=false, dispellable="strong", delivery="spell", targeted=true, primary_harm="disable", timing="at_impact", severity="survivable", add_kinds={"dispel_strong"},
+        note="[VERIFY] the name (plan 2, U10). Scythe of Vyse's hex (KV item_sheepstick: unit target 800, cast point 0, 2.8 s, dispellable yes_strong). Filed like Lion's Hex, but at impact: an item has no cast animation and no cast point, so nothing is armed before it, and a hexed hero cannot use items. L-045." },
+    ["modifier_lion_impale"] = { school="magical", damage_type="magical", pierces_spell_immunity=false, dispellable="strong", delivery="projectile_line", primary_harm="disable", timing="at_impact", lotus_reflectable=false, severity="survivable", add_kinds={"dispel_strong"},
+        note="Earth Spike's landed stun (KV lion_impale: point or unit target, a line 140 wide at 2800, cast point 0.3, magical, enemies_no, dispellable yes_strong; 1.3-2.2 s stun, 105-300 damage). Filed like Fissure's landed stun (L-022). ABILITY_TO_THREAT keeps lion_impale = nil, so the cast animation resolves as before. L-045." },
+    ["modifier_tusk_snowball_visible"] = { school="none", damage_type="none", pierces_spell_immunity=false, dispellable="none", delivery="spell", primary_harm="disable", timing="post_apply", lotus_reflectable=false, severity="survivable",
+        note="The Snowball's vision mark, on the target as Tusk starts it (Bex's field test 8, just before modifier_tusk_snowball_target). No harm by itself: the Snowball is answered from its target mark (canonical modifier_tusk_snowball_movement). Counters none, like Retribution's tracker. Informational row. L-045." },
+    ["modifier_sniper_headshot_slow"] = { school="physical", damage_type="physical", pierces_spell_immunity=false, dispellable="none", delivery="attack", primary_harm="damage", timing="post_apply", lotus_reflectable=false, severity="survivable", drop_kinds={"physical_immune", "damage_block", "invis", "displacement_far", "displacement_perp"},
+        note="Headshot's proc slow (KV sniper_headshot: passive, physical, enemies_no, 40% of his attacks; a full slow for 0.2-0.5 s with 20-110 bonus damage; the KV gives no dispel type). Over before a save could matter, and his next attacks are not this mark's business, so the attack kinds are dropped: no save counters it. Informational row. L-045." },
+    ["modifier_sniper_headshot_knockback"] = { school="physical", damage_type="none", pierces_spell_immunity=false, dispellable="none", delivery="attack", primary_harm="displacement", timing="post_apply", lotus_reflectable=false, severity="survivable", drop_kinds={"physical_immune", "damage_block", "invis", "displacement_far", "displacement_perp"},
+        note="Headshot's push (KV sniper_headshot: knockback_distance 50, 100 with the talent), from the same proc as modifier_sniper_headshot_slow; the hero has been moved when the mark lands, so no save counters it. Informational row. L-045." },
 }
 
 ----------------------------------------------------------------------------
@@ -641,6 +737,7 @@ ThreatData.THREAT_PROFILE = {
 ThreatData.SAVE_PUSH_DISTANCE = {
     item_hurricane_pike     = sg("item_hurricane_pike",     "enemy_push", 425),
     item_force_staff        = sg("item_force_staff",        "enemy_push", 600),
+    item_caduceus           = sg("item_caduceus",           "enemy_push", 600),  -- Bex v0.3.1 (L-012)
     grenade_self            = 475,
     -- Blink variants: instant teleport. Always breaks any tether.
     item_blink              = sg("item_blink",              "range", 1200),
@@ -1024,6 +1121,27 @@ ThreatData.THREATS_ON_SELF = {
     -- rejected Grave Chill (a HARD DISABLE) as unfixable; six more aliases came back once it was
     -- added. Keep `_debuff` in mind before trusting any future suffix filter.
     modifier_beastmaster_axe_stack_counter        = { role = "aux",          save = "informational" },
+    -- Bex v0.3.3 (ledger L-017, T8): Bex & Bogg as an enemy. The roles are chosen for what
+    -- their readers do with them: lib/channel_gate counts hard_disable, channel_on_me and
+    -- breaks_channel as channel breakers (through ABILITY_TO_THREAT), and Sniper's "Lotus
+    -- first" switch answers hard_disable at once. A root does not break a channel, and
+    -- nothing can be cast while Mad or swallowed, so none of the five is hard_disable.
+    modifier_bex_madness_debuff                   = { role = "taunt",   save = "informational", breaks_channel = true },  -- Mad: silenced and muted, so no save of his own; it ends a channel or a teleport
+    modifier_bex_cosmic_horrors_rooted            = { role = "trapped", save = "bkb_or_dispel" },                         -- Q's root (1-2.5 s): a basic dispel frees him
+    modifier_bex_eldritch_grasp_latch             = { role = "drain",   save = "force_or_pike", breaks_channel = true },  -- W: latched, pulled to the anchor 3 s later; a push or Blink out of latch range frees him
+    modifier_bex_engorge_victim                   = { role = "trapped", save = "informational", breaks_channel = true },  -- swallowed for 2 s, out of the world: nothing helps once inside
+    modifier_bex_howling_mass_victim              = { role = "trapped", save = "informational", breaks_channel = true },  -- Valve's name for the same state; not seen in a field log
+    -- Bex v0.6.2, ledger L-045 (plan 2, 4.6 step 2). Global Silence's name as it lands was seen in
+    -- Bex's field test 8; Vyse's is the usual pattern, not yet seen [VERIFY]; the last four were
+    -- named by her threat_unknown lines (field tests 7 to 9). No breaks_channel tag on the
+    -- silence, as on Death Prophet's and Last Word's rows, so lib/channel_gate's default rule
+    -- is unchanged.
+    modifier_silencer_global_silence              = { role = "silence_on_me", save = "bkb_or_dispel" },
+    modifier_sheepstick_debuff                    = { role = "hard_disable",  save = "pre_arm" },        -- Scythe of Vyse (hint as Lion's Hex)
+    modifier_lion_impale                          = { role = "hard_disable",  save = "displacement" },   -- Earth Spike's landed stun, as Fissure's
+    modifier_tusk_snowball_visible                = { role = "aux",           save = "informational" },  -- the Snowball's vision mark at its start
+    modifier_sniper_headshot_slow                 = { role = "kiting_slow",   save = "informational" },  -- a 0.2-0.5 s proc slow
+    modifier_sniper_headshot_knockback            = { role = "kiting_slow",   save = "informational" },  -- the same proc's 50 push
 }
 
 ----------------------------------------------------------------------------
@@ -1113,6 +1231,11 @@ ThreatData.ENEMY_CHANNEL_MODIFIERS = {
     -- v6.7 (verify modifier names):
     modifier_disruptor_static_storm_thinker = true,
     modifier_pugna_life_drain              = true,
+    -- Bex v0.3.3 (ledger L-017, T8): her standing Shriek, on her while she channels it (field
+    -- tests 1-4). A stun, mini-stun, silence, pull, fear, hex or banish ends it; a root or a
+    -- knockback does not (Bex's study). The blast in Mass form (modifier_bex_shriek_radial)
+    -- is left out: her Mass shield makes a punish there unlikely to pay.
+    modifier_bex_shriek                    = true,
 }
 
 ----------------------------------------------------------------------------
@@ -1224,8 +1347,10 @@ ThreatData.ABILITY_TO_THREAT = {
     snapfire_firesnap_cookie            = "modifier_snapfire_firesnap_cookie",
     primal_beast_rock_throw             = "modifier_primal_beast_rock_throw",
     kunkka_ghostship                    = "modifier_kunkka_ghostship",
-    antimage_mana_void                  = "modifier_antimage_mana_void",
-    luna_lucent_beam                    = "modifier_luna_lucent_beam",
+    -- Ledger L-006: antimage_mana_void and luna_lucent_beam stood here too.
+    -- The rows below (batches 2 and 3) set both to nil on purpose ("anim-path
+    -- only"), and in a table constructor the later row wins, so these two
+    -- were dead data. Removed; nothing changes at run time.
     invoker_deafening_blast             = "modifier_invoker_deafening_blast",
     queenofpain_sonic_wave              = "modifier_queenofpain_sonic_wave",
     drow_ranger_wave_of_silence         = "modifier_drow_ranger_wave_of_silence",
@@ -1303,7 +1428,8 @@ ThreatData.ABILITY_TO_THREAT = {
     gyrocopter_call_down                = "modifier_gyrocopter_call_down_slow",          -- vpk - v6.15.263
     kunkka_torrent                      = "modifier_kunkka_torrent_thinker",             -- (verify) - v6.15.263 (thinker entity for AOE warning)
     kunkka_x_marks_the_spot             = "modifier_kunkka_x_marks_the_spot",            -- vpk - v6.15.263
-    nevermore_requiem_of_souls          = "modifier_nevermore_requiem",                  -- vpk - v6.15.263
+    nevermore_requiem_of_souls          = "modifier_nevermore_requiem",                  -- vpk - v6.15.263. LEGACY name (ledger L-006): Lina.lua and Sniper.lua look it up through their own anim maps; keep until their rework
+    nevermore_requiem                   = "modifier_nevermore_requiem",                  -- ledger L-006: the game's name for Requiem of Souls (npc_abilities 7.42a)
     terrorblade_sunder                  = nil,                                            -- v6.15.263: no Sniper modifier (instant HP swap); anim-path only
     -- v6.15.265 zero-coverage fill batch 3
     doom_bringer_infernal_blade         = "modifier_doom_bringer_infernal_blade",        -- vpk - v6.15.265
@@ -1369,7 +1495,8 @@ ThreatData.ABILITY_TO_THREAT = {
     keeper_of_the_light_radiant_bind    = "modifier_keeper_of_the_light_radiant_bind",    -- harvested 2026-05-24 (anti-ranged disable)
     legion_commander_press_the_attack   = "modifier_legion_commander_intimidate_slow",    -- harvested 2026-05-24 (verify ability name)
     -- v6.15.272 second-match harvest
-    faceless_void_timelock              = "modifier_faceless_void_timelock_freeze",       -- harvested 2026-05-25 (passive)
+    faceless_void_timelock              = "modifier_faceless_void_timelock_freeze",       -- harvested 2026-05-25 (passive). LEGACY name (ledger L-006)
+    faceless_void_time_lock             = "modifier_faceless_void_timelock_freeze",       -- ledger L-006: the game's name for Time Lock (npc_abilities 7.42a)
     faceless_void_time_dilation         = "modifier_faceless_void_time_dilation_distortion", -- harvested 2026-05-25
     largo_frogstomp                     = "modifier_largo_frogstomp_debuff",              -- harvested 2026-05-25 (was nil placeholder in v6.15.270)
     largo_croak_of_genius               = "modifier_largo_croak_of_genius_debuff",        -- harvested 2026-05-25 (was nil placeholder in v6.15.270)
@@ -1383,7 +1510,7 @@ ThreatData.ABILITY_TO_THREAT = {
     ancient_apparition_bone_chill       = "modifier_ancient_apparition_bone_chill_debuff", -- harvested 2026-05-25
     magnataur_shockwave                 = "modifier_magnataur_shockwave_pull",            -- harvested 2026-05-25 (verify ability name)
     snapfire_lil_shredder               = "modifier_snapfire_lil_shredder_debuff",        -- harvested 2026-05-25
-    snapfire_magma_burn                 = "modifier_snapfire_magma_burn_slow",            -- harvested 2026-05-25 (verify ability name)
+    snapfire_magma_burn                 = "modifier_snapfire_magma_burn_slow",            -- harvested 2026-05-25 (verify ability name). LEGACY (ledger L-006): no ability has this name in 7.42a; the magma is Mortimer Kisses' pool (snapfire_mortimer_kisses, mapped above) [VERIFY in game]
     witch_doctor_maledict               = "modifier_maledict",                            -- harvested 2026-05-25
     -- v6.15.198 harvest - anim-route mappings for the threats harvested
     -- into THREATS_ON_SELF this version. Where one ability lands MULTIPLE
@@ -1403,6 +1530,18 @@ ThreatData.ABILITY_TO_THREAT = {
     viper_poison_attack                 = "modifier_viper_poison_attack_slow",               -- harvested (passive on-attack)
     necrolyte_heartstopper_aura         = "modifier_necrolyte_heartstopper_aura_effect",     -- harvested (passive aura)
     vengefulspirit_retribution          = "modifier_vengefulspirit_retribution_tracker",     -- harvested (shard tracker)
+    -- Bex v0.3.3 (ledger L-017, T8): Bex & Bogg. The Shriek, the Mass and the Tendril put no
+    -- known modifier on their target: the Shriek's waves and the Tendril's slams add Madness
+    -- (the threat is the Mad state that follows), and the Mass is her own form.
+    bex_cosmic_horrors                  = "modifier_bex_cosmic_horrors_rooted",
+    bex_eldritch_grasp                  = "modifier_bex_eldritch_grasp_latch",
+    bex_engorge                         = "modifier_bex_engorge_victim",
+    bex_shriek                          = nil,
+    bex_howling_mass                    = nil,
+    bex_tendril                         = nil,
+    -- Bex v0.6.2 (ledger L-045): Global Silence as it lands. No animation map (the lib's, Lina's,
+    -- Sniper's) has Silencer's ultimate, so no cast animation resolves it today.
+    silencer_global_silence             = "modifier_silencer_global_silence",
 }
 
 ----------------------------------------------------------------------------
@@ -1903,6 +2042,46 @@ ThreatData.LINE_PROJECTILE_INTERCEPTS = {
     -- displacement out of the line breaks it). Lifted to lib at v0.5.147.
     npc_dota_hero_rattletrap    = { ability = "rattletrap_hookshot",    threat_mod = "modifier_rattletrap_hookshot", hit_radius = 125 },
 }
+
+-- L-043 (14 Dec 2026, Bex v0.6.1): a second line catalog, keyed by the
+-- source hero like LINE_PROJECTILE_INTERCEPTS above, which stays as it is
+-- (Lina passes that table and must not start answering new spells). A row:
+--   ability       the spell
+--   threat_mod    its threat row (nil: no row in this file yet; the
+--                 dispatch then runs the line_projectile chain by hint)
+--   hit_radius    the line's width in the game files (the same field as
+--                 above; HandleLineProjectile adds its 75 of slack)
+--   speed_key     the special that holds its speed, for a live read
+--   speed         that special's value in the game files
+--   width_key     the special that holds its width, for a live read
+--   speed_scepter its speed with Aghanim's Scepter, where the game files
+--                 change it (special_bonus_scepter)
+-- Values from the 7.42a game files (Bex and bogg/game_data/
+-- npc_abilities.json). Every row waits for a field log showing that the
+-- game sends a linear projectile for it (plan 2, U8). Read by Bex v0.6.1
+-- (Guard.LINE_CATALOG); no other brain reads it.
+ThreatData.LINE_PROJECTILE_WIDE = {
+    -- a Break of up to 5 s and a big hit, from up to 3,000 away; no threat row in this file yet
+    npc_dota_hero_hoodwink     = { ability = "hoodwink_sharpshooter", hit_radius = 125, speed_key = "arrow_speed",
+                                   speed = 2200, width_key = "arrow_width", speed_scepter = 2750 },
+    npc_dota_hero_mars         = { ability = "mars_spear", threat_mod = "modifier_mars_spear", hit_radius = 125,
+                                   speed_key = "spear_speed", speed = 1400, width_key = "spear_width" },
+    -- crosses its 650 in 0.23 s: helps only a cast from full range (his animation stays the real reader)
+    npc_dota_hero_lion         = { ability = "lion_impale", hit_radius = 140, speed_key = "speed", speed = 2800,
+                                   width_key = "width" },
+    npc_dota_hero_nyx_assassin = { ability = "nyx_assassin_impale", threat_mod = "modifier_nyx_assassin_impale",
+                                   hit_radius = 140, speed_key = "speed", speed = 1600, width_key = "width" },
+    npc_dota_hero_sand_king    = { ability = "sandking_burrowstrike", threat_mod = "modifier_sandking_burrowstrike",
+                                   hit_radius = 150, speed_key = "burrow_speed", speed = 2000, width_key = "burrow_width",
+                                   speed_scepter = 3000 },
+}
+
+-- L-043: line projectiles known by their name, for a line whose source
+-- gives no entry: { { match = "<part of data.name or data.fullName>",
+-- entry = { ability, threat_mod, hit_radius } }, ... } (lib/defense
+-- HandleLineProjectile's opts.catalog_by_name, L-042). Empty until a field
+-- log names the projectiles (Bex's olpc_entered pn=, plan 2's round B, U8).
+ThreatData.LINE_PROJECTILE_BY_NAME = {}
 
 ThreatData.THREAT_ARRIVAL_TIMING = {
 
@@ -2426,11 +2605,15 @@ ThreatData.THREAT_ARRIVAL_TIMING = {
     -- (line emanates from ES). Brain has plenty of time to react during
     -- the post-cast delay; this is a rare case where post_cast_delay
     -- actually matters for save timing.
+    -- Ledger L-006: the spell is Elder Titan's (Earthshaker has no Earth
+    -- Splitter), so kv_ability now names it and the live cast point can be
+    -- read (0.4 in 7.42a; 0.5 stays the fallback). The entry's key
+    -- (modifier_earthshaker_earthsplitter) is unverified too [VERIFY in game].
     modifier_earthshaker_earthsplitter = {
         kind            = "cast_point_targeted",
         speed_source    = "instant",
         speed_fallback  = 0,
-        kv_ability      = "earthshaker_earth_splitter",
+        kv_ability      = "elder_titan_earth_splitter",
         kv_cast_point_key = "AbilityCastPoint",
         cast_point      = 0.5,
         post_cast_delay = 3.0,
@@ -2833,9 +3016,49 @@ function ThreatData.ChargeRampKinematics(entry, caster, kv_lookup, elapsed_s)
     return live, accel, rem
 end
 
+---L-032 (13 Dec 2026, Bex project): the arrival-timing entry for a name.
+---THREAT_ARRIVAL_TIMING holds one modifier name per threat, and
+---ComputeArrivalTime looks a name up as it is given, so 12 alias names whose
+---canonical name is a key miss (Charge of Darkness's _target, _debuff and _vision
+---marks, Snowball's _target, Static Storm's victim modifier, Finger of Death's
+---_delay ...), and two keys are not their own canonical name
+---(modifier_kez_grappling_claw_movement folds to _slow, modifier_pudge_dismember
+---to _pull), so their canonical names miss too. This finds the entry by the exact
+---key; else by the canonical name as a key; else by a key whose canonical name is
+---the same; else by a key whose kv_ability is the name (an ability name). When
+---several keys fit one step, the first in string order wins. Pure.
+---@param name string|nil  a modifier or ability name
+---@return string|nil key, table|nil entry
+function ThreatData.ArrivalEntry(name)
+    if type(name) ~= "string" or name == "" then return nil, nil end
+    local T = ThreatData.THREAT_ARRIVAL_TIMING
+    if type(T) ~= "table" then return nil, nil end
+    if T[name] then return name, T[name] end
+    local canon = ThreatData.CanonicalMod(name)
+    if canon and T[canon] then return canon, T[canon] end
+    local best
+    for k in pairs(T) do
+        if ThreatData.CanonicalMod(k) == canon and (not best or k < best) then best = k end
+    end
+    if not best then
+        for k, e in pairs(T) do
+            if type(e) == "table" and e.kv_ability == name and (not best or k < best) then best = k end
+        end
+    end
+    if best then return best, T[best] end
+    return nil, nil
+end
+
 function ThreatData.ComputeArrivalTime(threat_mod, caster, target, modifier_handle, kv_lookup, opts)
     if not (threat_mod and caster and target) then return nil end
-    if not (ThreatData.THREAT_ARRIVAL_TIMING and ThreatData.THREAT_ARRIVAL_TIMING[threat_mod]) then
+    -- L-032: opts.canonical finds the entry through ArrivalEntry when the name
+    -- is not a key itself; without it the name must be a key, as always.
+    local entry = ThreatData.THREAT_ARRIVAL_TIMING and ThreatData.THREAT_ARRIVAL_TIMING[threat_mod]
+    if not entry and opts and opts.canonical then
+        local _, e = ThreatData.ArrivalEntry(threat_mod)
+        entry = e
+    end
+    if not entry then
         return nil
     end
     if not (Entity.IsEntity and Entity.IsEntity(caster) and Entity.IsEntity(target)) then
@@ -2847,7 +3070,6 @@ function ThreatData.ComputeArrivalTime(threat_mod, caster, target, modifier_hand
     if not (Target.IsAlive and Target.IsAlive(caster) and Target.IsAlive(target)) then
         return nil
     end
-    local entry = ThreatData.THREAT_ARRIVAL_TIMING[threat_mod]
 
     -- Derive effective travel speed.
     local speed = entry.speed_fallback or 0
@@ -2923,6 +3145,16 @@ function ThreatData.ComputeArrivalTime(threat_mod, caster, target, modifier_hand
         if abil and Ability.GetCastPoint then
             local ok, v = pcall(Ability.GetCastPoint, abil, true)
             if ok and type(v) == "number" and v > 0 then cast_pt = v end
+        end
+    end
+    -- L-032: a caller that asks again while the cast point runs says how much of
+    -- it has passed (opts.cast_elapsed_s), or that it is over (opts.cast_point_done);
+    -- without them the whole cast point is added on every call, as always.
+    if opts then
+        if opts.cast_point_done then
+            cast_pt = 0
+        elseif type(opts.cast_elapsed_s) == "number" and opts.cast_elapsed_s > 0 then
+            cast_pt = math.max(0, cast_pt - opts.cast_elapsed_s)
         end
     end
 
@@ -3323,6 +3555,76 @@ ThreatData.THREAT_CATEGORY = {
     modifier_spectre_spectral_dagger_in_path   = "kiting_slow",       -- v6.15.273 (chase marker)
     modifier_maledict                          = "kiting_slow",       -- v6.15.273 (WD Maledict mark)
     modifier_maledict_dot                      = "kiting_slow",       -- v6.15.273 (WD Maledict tick)
+    -- Bex v0.3.3 (ledger L-017, T8): Bex & Bogg as an enemy
+    modifier_bex_madness_debuff                = "targeted_disable",  -- the Mad state (its row is informational: muted, no save; Lina's ally saves skip this category)
+    modifier_bex_cosmic_horrors_rooted         = "targeted_disable",  -- Q's root: the dispels lead this chain
+    modifier_bex_eldritch_grasp_latch          = "drain",             -- a tether to the anchor: push or Blink out first
+    modifier_bex_engorge_victim                = "delayed_aoe",       -- a 350 area around her after a 0.3 s cast point
+    modifier_bex_howling_mass_victim           = "delayed_aoe",
+    -- Bex v0.3.3, ledger L-020 (plan 5.6, T1 batch 1): informational rows (no brain dispatches them when they land) take the lib's no-chain category kiting_slow and severity low.
+    modifier_beastmaster_axe_stack_counter        = "kiting_slow",      -- Wild Axes' damage-amp stack (informational)
+    modifier_dazzle_innate_weave_armor            = "kiting_slow",      -- Weave's armor swing (informational)
+    modifier_dazzle_innate_weave_armor_counter    = "kiting_slow",      -- its stack counter (informational)
+    modifier_drowranger_wave_of_silence_knockback = "kiting_slow",      -- Gust's push (informational; the silence is its own row)
+    modifier_gyrocopter_call_down_slow            = "kiting_slow",      -- Call Down's slow (informational)
+    modifier_lich_frostnova_slow                  = "kiting_slow",      -- Frost Blast's slow (informational)
+    modifier_necrolyte_heartstopper_aura_effect   = "kiting_slow",      -- Heartstopper's aura (informational)
+    modifier_omniknight_degen_aura_effect         = "kiting_slow",      -- Degen Aura's slow (informational)
+    modifier_oracle_fortunes_end_purge            = "kiting_slow",      -- Fortune's End's purge (informational)
+    modifier_oracle_purifying_flames              = "kiting_slow",      -- Purifying Flames' heal-over-time (informational)
+    modifier_phantom_assassin_stiflingdagger      = "kiting_slow",      -- Stifling Dagger's slow (informational)
+    modifier_skeleton_king_reincarnate_slow       = "kiting_slow",      -- Reincarnation's slow (informational)
+    modifier_skeleton_king_reincarnation_spawn_skeletons = "kiting_slow",      -- a spawn marker (informational)
+    modifier_skywrath_mage_arcane_bolt_lifesteal  = "kiting_slow",      -- a buff on Skywrath Mage (informational)
+    modifier_truesight                            = "kiting_slow",      -- true sight from a tower, the fountain, Gem or a Sentry (informational)
+    -- Bex v0.3.3, ledger L-021 (plan 5.6, T1 batch 2): the last informational rows, Power Cogs, Techies (the Aghanim's Minefield Sign stays unfiled on purpose: see its RECOMMENDED_SAVES row), Torrent's severity.
+    modifier_vengefulspirit_retribution_tracker   = "kiting_slow",      -- a tracker (informational)
+    modifier_viper_corrosive_skin_slow            = "kiting_slow",      -- Corrosive Skin's slow on his attackers (informational)
+    modifier_viper_nethertoxin                    = "kiting_slow",      -- Nethertoxin's damage zone (informational; the mute is its own row)
+    modifier_zuus_static_field_slow               = "kiting_slow",      -- a Static Field slow (informational)
+    modifier_rattletrap_cog_marker                = "trap",             -- Power Cogs' ring: push or Blink out (Lina answers it with her own override)
+    modifier_rattletrap_cog_push                  = "trap",             -- a cog's push back into the ring (same answer)
+    modifier_techies_land_mine_burn               = "kiting_slow",      -- a mine's burn after the blast (no chain: the blast has landed)
+    modifier_techies_mutually_assured_destruction = "delayed_aoe",      -- M.A.D.: his corpse blows up 1.5 s later in 400 [VERIFY: the name]
+    modifier_techies_sticky_bomb_slow             = "targeted_disable", -- a bomb stuck on the hero: the dispels lead this chain
+    -- Bex v0.3.3, ledger L-022 (plan 5.6, T1 batch 3): rows Lina, Sniper and Bex dispatch when they land.
+    modifier_deathprophet_silence_debuff          = "targeted_disable", -- the live name of Silence (as modifier_death_prophet_silence)
+    modifier_drow_ranger_frost_arrows_slow        = "kiting_slow",      -- an attack slow
+    modifier_drowranger_wave_of_silence           = "targeted_disable", -- Gust's silence as it lands
+    modifier_earthshaker_fissure_stun             = "line_projectile",  -- Fissure's stun: its row's answer is to get away (displacement)
+    modifier_oracle_fortunes_end_channel_target   = "targeted_disable", -- Fortune's End: breaking his channel fires the bolt, so not channel_on_self
+    modifier_viper_nethertoxin_mute               = "delayed_aoe",      -- the zone's mute: out of the zone first
+    modifier_viper_poison_attack_slow             = "kiting_slow",      -- an attack slow
+    -- Bex v0.3.3, ledger L-023 (plan 5.6, T1 batch 4): the E3c sweep rows (no save field: Bex dispatches them, and a cast animation resolves the ones ABILITY_TO_THREAT names), first 11.
+    modifier_antimage_mana_void                   = "targeted_burst",   -- Mana Void (anim path only; ABILITY_TO_THREAT has no row on purpose)
+    modifier_batrider_flamebreak                  = "delayed_aoe",      -- a lobbed cocktail exploding in 400
+    modifier_bounty_hunter_wind_walk              = "physical_chase",   -- an invisible hunter's opening hit
+    modifier_centaur_hoof_stomp                   = "delayed_aoe",      -- a stomp around him after a 0.5 s wind-up
+    modifier_dawnbreaker_fire_wreath              = "delayed_aoe",      -- Starbreaker's swipes and smash around her
+    modifier_drow_ranger_wave_of_silence          = "targeted_disable", -- the older Gust key (what ABILITY_TO_THREAT names)
+    modifier_earthshaker_fissure                  = "line_projectile",  -- Fissure before it lands (what ABILITY_TO_THREAT names)
+    modifier_elder_titan_echo_stomp               = "delayed_aoe",      -- a 1.7 s channel, then a stomp in 475
+    modifier_huskar_inner_fire                    = "delayed_aoe",      -- a push from around him
+    modifier_invoker_deafening_blast              = "line_projectile",  -- a travelling wave
+    modifier_kez_shodo_sai                        = "physical_chase",   -- his parry and strike in front of him [VERIFY]
+    -- Bex v0.3.3, ledger L-024 (plan 5.6, T1 batch 5): the E3c sweep rows, last 10.
+    modifier_kunkka_ghostship                     = "delayed_aoe",      -- the ship crashes at the end of its run
+    modifier_luna_lucent_beam                     = "targeted_burst",   -- a targeted nuke and stun (anim path only)
+    modifier_monkey_king_boundless_strike         = "line_projectile",  -- a line strike after a 0.4 s cast point (what ABILITY_TO_THREAT names)
+    modifier_monkey_king_boundless_strike_stun    = "line_projectile",  -- the landed stun (VPK name)
+    modifier_primal_beast_rock_throw              = "delayed_aoe",      -- a lobbed rock landing in 225
+    modifier_queenofpain_sonic_wave               = "line_projectile",  -- a travelling wave of pure damage
+    modifier_skeleton_king_hellfire_blast         = "targeted_disable", -- a targeted stun projectile
+    modifier_snapfire_firesnap_cookie             = "delayed_aoe",      -- the fed unit hops 425 and lands stunning in 300
+    modifier_visage_stone_form_self_cast          = "delayed_aoe",      -- a familiar drops and stuns in 375
+    modifier_warlock_rain_of_chaos                = "delayed_aoe",      -- a golem lands in 600 after 0.5 s
+    -- Bex v0.6.2, ledger L-045 (plan 2, 4.6 step 2): Global Silence, Scythe of Vyse, Earth Spike's landed stun, three marks.
+    modifier_silencer_global_silence              = "targeted_disable", -- a silence, as Death Prophet's (L-022)
+    modifier_sheepstick_debuff                    = "targeted_disable", -- a hex, as Lion's
+    modifier_lion_impale                          = "line_projectile",  -- a landed line stun, as Fissure's (L-022)
+    modifier_tusk_snowball_visible                = "kiting_slow",      -- informational (L-020's class for marks)
+    modifier_sniper_headshot_slow                 = "kiting_slow",      -- informational
+    modifier_sniper_headshot_knockback            = "kiting_slow",      -- informational
 }
 
 ---@param threat_mod string|nil
@@ -3330,6 +3632,20 @@ ThreatData.THREAT_CATEGORY = {
 function ThreatData.CategoryOf(threat_mod)
     if not threat_mod then return "reactive" end
     return ThreatData.THREAT_CATEGORY[threat_mod] or "reactive"
+end
+
+---Bex v0.3.3 (ledger L-015): the category, or nil for a modifier THREAT_CATEGORY does
+---not list. CategoryOf above answers "reactive" there, and lib/defense then never uses
+---the category hint its caller passed (FEATURE_RESEARCH.md T2): no composed chain, so a
+---hero's ability saves are not in it. A hero that wants its hint used hands Defense.New a
+---view of this module whose CategoryOf is this function:
+---  TD = setmetatable({ CategoryOf = ThreatData.CategoryOrNil }, { __index = ThreatData })
+---CategoryOf stays as it is for the brains that read it today.
+---@param threat_mod string|nil
+---@return string|nil
+function ThreatData.CategoryOrNil(threat_mod)
+    if not threat_mod then return nil end
+    return ThreatData.THREAT_CATEGORY[threat_mod]
 end
 
 ----------------------------------------------------------------------------
@@ -3550,6 +3866,72 @@ ThreatData.THREAT_SEVERITY = {
     modifier_spectre_spectral_dagger_in_path   = "low",    -- v6.15.273
     modifier_maledict                          = "medium", -- v6.15.273 setup for pickoff burst
     modifier_maledict_dot                      = "low",    -- v6.15.273
+    -- Bex v0.3.3 (ledger L-017, T8): Bex & Bogg as an enemy
+    modifier_bex_madness_debuff                = "high",   -- 2.5-3.5 s without control while her team hits him
+    modifier_bex_cosmic_horrors_rooted         = "low",    -- a short root: keeps the long-cooldown saves for the Shriek and Engorge
+    modifier_bex_eldritch_grasp_latch          = "medium", -- the pull into her team and her Shriek's cone
+    modifier_bex_engorge_victim                = "high",   -- 2 s gone, 150-300 magical, then thrown out next to her
+    modifier_bex_howling_mass_victim           = "high",
+    -- Bex v0.3.3, ledger L-020 (plan 5.6, T1 batch 1): informational rows (no brain dispatches them when they land) take the lib's no-chain category kiting_slow and severity low.
+    modifier_beastmaster_axe_stack_counter        = "low",    -- a marker; the axes' hit has landed
+    modifier_dazzle_innate_weave_armor            = "low",    -- an armor swing
+    modifier_dazzle_innate_weave_armor_counter    = "low",    -- a stack counter
+    modifier_drowranger_wave_of_silence_knockback = "low",    -- 0.4-0.9 s of push
+    modifier_gyrocopter_call_down_slow            = "low",    -- a recoverable slow; also the threat Lina, Sniper and Bex resolve for Call Down's animation
+    modifier_lich_frostnova_slow                  = "low",    -- a recoverable slow
+    modifier_necrolyte_heartstopper_aura_effect   = "low",    -- an aura tick; walk out
+    modifier_omniknight_degen_aura_effect         = "low",    -- a small slow
+    modifier_oracle_fortunes_end_purge            = "low",    -- the purge has happened
+    modifier_oracle_purifying_flames              = "low",    -- net minor
+    modifier_phantom_assassin_stiflingdagger      = "low",    -- a brief slow
+    modifier_skeleton_king_reincarnate_slow       = "low",    -- a slow near his revival
+    modifier_skeleton_king_reincarnation_spawn_skeletons = "low",    -- a marker
+    modifier_skywrath_mage_arcane_bolt_lifesteal  = "low",    -- not a debuff on us
+    modifier_truesight                            = "low",    -- vision only
+    -- Bex v0.3.3, ledger L-021 (plan 5.6, T1 batch 2): the last informational rows, Power Cogs, Techies (the Aghanim's Minefield Sign stays unfiled on purpose: see its RECOMMENDED_SAVES row), Torrent's severity.
+    modifier_vengefulspirit_retribution_tracker   = "low",    -- no direct threat
+    modifier_viper_corrosive_skin_slow            = "low",    -- stop hitting him
+    modifier_viper_nethertoxin                    = "low",    -- leave the zone
+    modifier_zuus_static_field_slow               = "low",    -- a recoverable slow
+    modifier_kunkka_torrent_stun                  = "medium", -- 1.4 s stun and 110-320 damage (medium was already its default)
+    -- Bex v0.3.3, ledger L-022 (plan 5.6, T1 batch 3): rows Lina, Sniper and Bex dispatch when they land.
+    modifier_deathprophet_silence_debuff          = "low",    -- as modifier_death_prophet_silence
+    modifier_drow_ranger_frost_arrows_slow        = "low",    -- an attack slow; long-cooldown saves wait above 75% health
+    modifier_drowranger_wave_of_silence           = "low",    -- as Death Prophet's silence
+    modifier_earthshaker_fissure_stun             = "medium", -- 1-1.6 s stun and 100-280 damage
+    modifier_oracle_fortunes_end_channel_target   = "medium", -- a root of 0.75-2.75 s and damage
+    modifier_viper_nethertoxin_mute               = "low",    -- as the other silences
+    modifier_viper_poison_attack_slow             = "low",    -- an attack slow; long-cooldown saves wait above 75% health
+    -- Bex v0.3.3, ledger L-023 (plan 5.6, T1 batch 4): the E3c sweep rows (no save field: Bex dispatches them, and a cast animation resolves the ones ABILITY_TO_THREAT names), first 11.
+    modifier_antimage_mana_void                   = "high",   -- an ultimate burst
+    modifier_batrider_flamebreak                  = "medium", -- 0.5 s stun, a push and a burn
+    modifier_bounty_hunter_wind_walk              = "medium", -- 0.9-1.5 s stun from his hit
+    modifier_centaur_hoof_stomp                   = "medium", -- 1.6-2.2 s stun
+    modifier_dawnbreaker_fire_wreath              = "medium", -- 0.6-1.2 s smash stun
+    modifier_drow_ranger_wave_of_silence          = "low",    -- as the live silence
+    modifier_earthshaker_fissure                  = "medium", -- as the landed stun
+    modifier_elder_titan_echo_stomp               = "medium", -- 0.2 s stun and a 2-4.4 s sleep
+    modifier_huskar_inner_fire                    = "low",    -- a push and a disarm
+    modifier_invoker_deafening_blast              = "medium", -- a long push and disarm in his combos
+    modifier_kez_shodo_sai                        = "medium", -- 0.5-0.8 s stun
+    -- Bex v0.3.3, ledger L-024 (plan 5.6, T1 batch 5): the E3c sweep rows, last 10.
+    modifier_kunkka_ghostship                     = "medium", -- 1.2 s stun at the crash
+    modifier_luna_lucent_beam                     = "medium", -- 0.6 s stun, 75-300 damage
+    modifier_monkey_king_boundless_strike         = "medium", -- 0.75-1.5 s stun with a crit
+    modifier_monkey_king_boundless_strike_stun    = "medium", -- as above
+    modifier_primal_beast_rock_throw              = "medium", -- 1.4 s stun, 300 + strength damage
+    modifier_queenofpain_sonic_wave               = "high",   -- an ultimate; BKB does not stop it
+    modifier_skeleton_king_hellfire_blast         = "medium", -- 1.2-1.8 s stun and a burn
+    modifier_snapfire_firesnap_cookie             = "medium", -- 1-2.2 s stun
+    modifier_visage_stone_form_self_cast          = "medium", -- 0.8-1.2 s stun
+    modifier_warlock_rain_of_chaos                = "medium", -- 0.8 s stun, then the golem
+    -- Bex v0.6.2, ledger L-045 (plan 2, 4.6 step 2): Global Silence, Scythe of Vyse, Earth Spike's landed stun, three marks.
+    modifier_silencer_global_silence              = "low",    -- 4.5-6 s silence, as the other silences (L-022)
+    modifier_sheepstick_debuff                    = "medium", -- 2.8 s hex, as Lion's
+    modifier_lion_impale                          = "medium", -- 1.3-2.2 s stun, as Fissure's landed stun
+    modifier_tusk_snowball_visible                = "low",    -- informational
+    modifier_sniper_headshot_slow                 = "low",    -- informational
+    modifier_sniper_headshot_knockback            = "low",    -- informational
 }
 
 ----------------------------------------------------------------------------
@@ -3592,6 +3974,80 @@ ThreatData.SAVE_COOLDOWN_TIER = {
     item_arcane_blink   = "low",     -- 12s CD
     item_overwhelming_blink = "low", -- 15s CD
     item_phase_boots    = "low",     -- 5s CD
+    -- Bex v0.3.1 (L-012): the 7.42 items and the heals (cooldowns from lib/item_data, 7.42a)
+    item_caduceus       = "low",     -- 19s CD, shared with Force Staff
+    item_heavens_halberd = "low",    -- 15s CD
+    item_skypiercer     = "low",     -- 15s CD, shared with Heaven's Halberd
+    item_magic_wand     = "low",     -- 15s CD
+    item_magic_stick    = "low",     -- 17s CD
+    item_faerie_fire    = "low",     -- 5s CD, one charge
+    item_cheese         = "high",    -- 40s CD, one charge, 2,500 health
+}
+
+----------------------------------------------------------------------------
+-- BKB_FULLY_BLOCKS and HIGH_CD_SAVES - the lists two lib/defense gates read
+----------------------------------------------------------------------------
+
+---Bex v0.3.3 (ledger L-016, FEATURE_RESEARCH.md T9): Lina's two gate lists, moved here
+---so every brain reads one copy. Lina keeps her own (LINA_BKB_TRULY_BLOCKED_MODS and
+---high_cd_saves in Lina.lua) until her rework; the values are hers as they are.
+---
+---BKB_FULLY_BLOCKS: hits an ACTIVE Black King Bar already absorbs. A brain's
+---cfg.threat_fully_blocked answers true for them while its hero has
+---modifier_black_king_bar_immune, and lib/defense then spends no other save. Only hits
+---known to be blocked are listed: Doom, Duel, Finger of Death, Life Drain and
+---Berserker's Call pierce BKB and stay out (Lina refused to save inside her own BKB
+---against them and died there, Lina v0.5.22/v0.5.23).
+---@type table<string, boolean>
+ThreatData.BKB_FULLY_BLOCKS = {
+    modifier_lion_voodoo            = true,  -- Lion's Hex
+    modifier_shadow_shaman_voodoo   = true,  -- Shadow Shaman's Hex
+    modifier_zuus_lightning_bolt    = true,  -- may not exist as a modifier: then it never matches
+    modifier_lina_laguna_blade      = true,  -- without Lina's Shard
+    modifier_tusk_snowball_target   = true,  -- Snowball can't be cast on a spell-immune unit
+    modifier_tusk_snowball_movement = true,  -- the rolling phase (the key Lina's armed Snowball uses)
+    modifier_sheepstick_debuff      = true,  -- Scythe of Vyse cannot target a spell-immune unit (L-045, Bex v0.6.2)
+}
+
+---HIGH_CD_SAVES: saves worth keeping for a real threat (cfg.high_cd_saves). lib/defense
+---skips them for a low-severity threat while the hero is above
+---severity_skip_hp_threshold. This is Lina's choice, not SAVE_COOLDOWN_TIER's "high"
+---tier: Glimmer Cape, Wind Waker and Eul's are "low" there by cooldown alone.
+---@type table<string, boolean>
+ThreatData.HIGH_CD_SAVES = {
+    item_lotus_orb      = true,
+    item_black_king_bar = true,
+    item_aeon_disk      = true,
+    item_pipe           = true,
+    item_glimmer_cape   = true,
+    item_wind_waker     = true,
+    item_cyclone        = true,
+}
+
+---BREAK_SOURCES (ledger L-038, Bex v0.5.2): what puts Break (MODIFIER_STATE_PASSIVES_DISABLED)
+---on a hero, keyed by the ability or item that applies it, and what removes it.
+---  dispel    "no": no dispel removes it, Black King Bar and strong dispels included;
+---            "basic": a basic dispel removes it (Lotus Orb, Manta Style, Disperser, BKB);
+---            "strong": only a strong dispel removes it.
+---  needs     "scepter" or "talent": the spell breaks only with it (absent: always).
+---  speed_cap true: the hit also caps move speed (Silver Edge: 200 for its 5 s).
+---Read from the 7.42a game files (SpellDispellableType: NO, YES, YES_STRONG), except Silver Edge,
+---whose file has no such key: the author played it on 13 Dec 2026 ("BKB does not stop break") and
+---Hotspawn's "Break in Dota 2" (2026) calls it undispellable. A brain finds the source of a Break
+---on its hero from each modifier's ability (Modifier.GetAbility); modifier names are not needed.
+---For the other brains: Sniper (Headshot, Take Aim) and Lina (Fiery Soul) have passives a Break
+---switches off; the table tells them which Breaks a dispel answers.
+---@type table<string, {dispel: string, needs: string|nil, speed_cap: boolean|nil}>
+ThreatData.BREAK_SOURCES = {
+    viper_viper_strike             = { dispel = "no" },                       -- does_break, 6 s
+    item_silver_edge               = { dispel = "no", speed_cap = true },     -- backstab_duration 5
+    nyx_assassin_vendetta          = { dispel = "no" },                       -- break_duration 4
+    phantom_assassin_fan_of_knives = { dispel = "no" },
+    doom_bringer_doom              = { dispel = "no",     needs = "scepter" },
+    primal_beast_uproar            = { dispel = "no",     needs = "scepter" }, -- projectile_break_duration 2.5
+    hoodwink_sharpshooter          = { dispel = "basic" },
+    naga_siren_ensnare             = { dispel = "basic",  needs = "scepter" },
+    shadow_shaman_voodoo           = { dispel = "strong", needs = "talent" },
 }
 
 ----------------------------------------------------------------------------
@@ -3752,6 +4208,56 @@ function ThreatData.SaveCounters(save_name, threat_mod)
         end
     end
     return false
+end
+
+---L-033 (13 Dec 2026, Bex project): a SaveCounters with a brain's own rules. A
+---brain hands it to lib/defense through a view of this module as cfg.TD (the
+---dispatcher calls c.TD.SaveCounters when it composes a chain and when it walks
+---one), so no other brain sees it:
+---  local TDV = setmetatable({ SaveCounters = TD.MakeSaveCounters({ strict = true }) },
+---                           { __index = TD })
+---SaveCounters lets a save that has no SAVE_KIND row pass against every threat.
+---Nine item saves have none: the builders of L-011 (Magic Wand, Magic Stick,
+---Faerie Fire, Cheese, Heaven's Halberd, Skypiercer), Ethereal Blade cast on
+---oneself, and the ally items Pavise and Linken's Sphere. And a threat whose name
+---has no THREAT_COUNTER row lets every save pass, also when its canonical name
+---has one (15 aliases, among them Charge of Darkness's marks on its target).
+---  opts.kinds      { [save] = { kind, ... } }: kinds for saves the shared table
+---                  lacks, or in place of its row, for this brain only.
+---  opts.strict     true: an item save (an "item_..." name) with no kind does not
+---                  pass against a threat that has counters; "all": a hero's own
+---                  spells neither (give them kinds in opts.kinds first).
+---  opts.canonical  true: a threat with no THREAT_COUNTER row is looked up by its
+---                  canonical name (CanonicalMod).
+---Without opts the function answers as SaveCounters does. It reads SAVE_KIND,
+---THREAT_COUNTER and CanonicalMod when it is called, so a test that patches them
+---is seen.
+---@param opts table|nil
+---@return function  (save_name, threat_mod) -> boolean
+function ThreatData.MakeSaveCounters(opts)
+    opts = opts or {}
+    local own, strict, canonical = opts.kinds, opts.strict, opts.canonical
+    return function(save_name, threat_mod)
+        if not threat_mod then return true end
+        local needs = ThreatData.THREAT_COUNTER[threat_mod]
+        if not needs and canonical then
+            local c = ThreatData.CanonicalMod(threat_mod)
+            needs = c and ThreatData.THREAT_COUNTER[c] or nil
+        end
+        if not needs then return true end
+        local kinds = (own and own[save_name]) or ThreatData.SAVE_KIND[save_name]
+        if not kinds then
+            if strict == "all" then return false end
+            if strict and type(save_name) == "string" and save_name:sub(1, 5) == "item_" then return false end
+            return true
+        end
+        for _, k in ipairs(kinds) do
+            for _, n in ipairs(needs) do
+                if k == n then return true end
+            end
+        end
+        return false
+    end
 end
 
 ---Returns true iff a displacement save will plausibly break the tether,
@@ -4108,6 +4614,46 @@ ThreatData.CANONICAL_MOD_ALIASES = {
 }
 
 ----------------------------------------------------------------------------
+-- ThreatData.VICTIM_SIDE_ALIASES (12 Dec 2026, Bex brain v0.3.0, ledger
+-- L-009). The aliases above that land on the VICTIM and mean their
+-- canonical threat. THREATS_ON_SELF lists most threats under the canonical
+-- name only, so a brain that looks a landed modifier up by its own name
+-- misses these; a brain may answer one of them as its canonical row. Read
+-- from each alias's source note above:
+--   the three Charge of Darkness marks: _vision (Lina's LINA_DEFER_TO_ARMED
+--     maps it to the charge), _target and _debuff (vpk)
+--   modifier_sandking_impale: the landed Burrowstrike stun (harvest)
+--   modifier_jakiro_ice_path_stun: the landed Ice Path stun (harvest)
+--   modifier_disruptor_static_storm: on the victim during the storm (vpk)
+--   modifier_tusk_snowball_target and modifier_pudge_dismember: they have
+--     THREATS_ON_SELF rows of their own; listed because they land on the
+--     victim too (changes nothing for a brain that finds the row first)
+-- Never a save on the one who carries them, so not listed:
+--   modifier_tusk_snowball_movement_friendly (an ally carried in a Tusk's
+--   snowball), modifier_legion_commander_duel_damage_boost (the duel's
+--   winner), modifier_kez_grappling_claw_movement (on Kez while he flies),
+--   modifier_lion_finger_of_death_kill_counter and
+--   modifier_obsidian_destroyer_sanity_eclipse_charge (caster side).
+-- Not listed, their canonical names are cast-point threats that a brain
+-- arms by the canonical name: modifier_lion_finger_of_death_delay (side not
+-- in its note) and modifier_tinker_laser_blind (lands with the hit).
+-- Unknown, left out [VERIFY]: modifier_tusk_snowball (a bare-name guard
+-- that may not exist) and modifier_phantom_assassin_phantom_strike (its
+-- note says the engine has no such modifier).
+----------------------------------------------------------------------------
+---@type table<string, boolean>
+ThreatData.VICTIM_SIDE_ALIASES = {
+    modifier_spirit_breaker_charge_of_darkness_vision = true,
+    modifier_spirit_breaker_charge_of_darkness_target = true,
+    modifier_spirit_breaker_charge_of_darkness_debuff = true,
+    modifier_sandking_impale                          = true,
+    modifier_jakiro_ice_path_stun                     = true,
+    modifier_disruptor_static_storm                   = true,
+    modifier_tusk_snowball_target                     = true,
+    modifier_pudge_dismember                          = true,
+}
+
+----------------------------------------------------------------------------
 -- ThreatData.CanonicalMod(mod_name) -- alias-fold a modifier name to its
 -- canonical lock-domain key.
 --
@@ -4171,6 +4717,205 @@ function ThreatData.AbilityToCanonical(ability_name)
         return nil
     end
     return ThreatData.CanonicalMod(mod)
+end
+
+
+----------------------------------------------------------------------------
+-- BREAKS_CHANNEL and BreaksChannel - what ends a channel (Bex v0.3.3, ledger
+-- L-019, FEATURE_RESEARCH.md T3)
+--
+-- Keyed by ABILITY name (the game files know abilities, not modifiers); the
+-- value is the kind of effect that ends the channel: "stun" (stuns,
+-- mini-stuns, freezes, lifts that stun), "hex", "sleep", "fear", "taunt"
+-- (Berserker's Call, Duel, the hypnotises that walk the target away),
+-- "silence", "forced_move" (knockbacks, pulls, drags, a teleport of the
+-- target) and "hidden" (banished or swallowed). A root, a slow, damage or a
+-- link never ends a channel, and none is listed.
+--
+-- Drafted by tools/gen_breaks_channel.py from three sources, then reviewed:
+-- the abilities lib/channel_gate counts (84 on 12 Dec 2026), Bex.lua's
+-- derived list (186: v0.3.2's rule on the 7.42a data) and the misses T3
+-- names (Burrowstrike, Skewer, Chronosphere, Hook, Black Hole, Earth Spike,
+-- Lucent Beam). 43 candidates are left out, each with its reason in the
+-- generator: the plan's over-counts (Freezing Field, Ice Blast, Echo Slam,
+-- Flux, Life Break; Howl's fear_duration is 0 in 7.42a), the roots, slows
+-- and links lib/channel_gate counts (Sticky Snare, Sprout, Entangle,
+-- Earthbind, Fortune's End, Demonic Purge, Grave Chill, Soul Chain,
+-- Omnislash, Night Stalker's Void), false hits of Bex's key words, spells
+-- that are in no 7.42a kit, and event modes. Items are not here (a brain
+-- names its own: Bex's INTERRUPT_ITEMS), nor passive bashes (they need an
+-- attack). [VERIFY] marks a row the game files could not settle.
+--
+-- No brain reads it yet. lib/channel_gate keeps its own rule (Tinker's
+-- project), and Bex compares her list with this one in her offline checks
+-- (tests/offline/breakers_check.py). Switching either to it changes when
+-- they hold a channel, so that is a decision of the author.
+----------------------------------------------------------------------------
+ThreatData.BREAKS_CHANNEL = {
+    alchemist_unstable_concoction_throw    = "stun",
+    ancient_apparition_cold_feet           = "stun",
+    ancient_golem_rockslide                = "stun",
+    antimage_mana_void                     = "stun",
+    arc_warden_spark_wraith                = "stun",
+    axe_berserkers_call                    = "taunt",
+    bane_fiends_grip                       = "stun",
+    bane_nightmare                         = "sleep",
+    batrider_flamebreak                    = "stun",
+    batrider_flaming_lasso                 = "forced_move",
+    beastmaster_primal_roar                = "stun",
+    beastmaster_summon_raptor_attack       = "stun",
+    bex_eldritch_grasp                     = "forced_move",
+    bex_engorge                            = "hidden",
+    bloodseeker_blood_bath                 = "silence",
+    bounty_hunter_wind_walk                = "stun",  -- [VERIFY] the stun comes with his attack out of invisibility
+    brewmaster_earth_hurl_boulder          = "stun",
+    brewmaster_fire_pull                   = "forced_move",
+    centaur_hoof_stomp                     = "stun",
+    centaur_khan_war_stomp                 = "stun",
+    chaos_knight_chaos_bolt                = "stun",
+    chaos_knight_reality_rift              = "forced_move",  -- [VERIFY] a teleport along a line; whether it ends a channel is not seen in game
+    dark_seer_vacuum                       = "forced_move",
+    dark_willow_cursed_crown               = "stun",
+    dark_willow_terrorize                  = "fear",
+    dawnbreaker_fire_wreath                = "stun",
+    death_prophet_silence                  = "silence",
+    disruptor_glimpse                      = "forced_move",  -- [VERIFY] a teleport back after its travel time
+    disruptor_static_storm                 = "silence",
+    doom_bringer_doom                      = "silence",
+    doom_bringer_infernal_blade            = "stun",
+    dragon_knight_dragon_tail              = "stun",
+    drow_ranger_glacier                    = "forced_move",
+    drow_ranger_wave_of_silence            = "silence",
+    earth_spirit_boulder_smash             = "forced_move",
+    earth_spirit_magnetize                 = "silence",
+    earth_spirit_rolling_boulder           = "stun",
+    earthshaker_fissure                    = "stun",
+    elder_titan_echo_stomp                 = "sleep",
+    elder_titan_echo_stomp_spirit          = "sleep",
+    enigma_black_hole                      = "stun",
+    enigma_malefice                        = "stun",
+    faceless_void_chronosphere             = "stun",
+    grimstroke_ink_creature                = "silence",
+    gyrocopter_homing_missile              = "stun",
+    hoodwink_bushwhack                     = "stun",
+    hoodwink_decoy                         = "stun",
+    huskar_inner_fire                      = "forced_move",
+    invoker_cold_snap                      = "stun",
+    invoker_deafening_blast                = "forced_move",
+    invoker_deafening_blast_ad             = "forced_move",
+    invoker_tornado                        = "forced_move",
+    invoker_tornado_ad                     = "forced_move",
+    jakiro_ice_path                        = "stun",
+    keeper_of_the_light_blinding_light     = "forced_move",
+    keeper_of_the_light_will_o_wisp        = "taunt",
+    kez_shodo_sai                          = "stun",
+    kez_shodo_sai_ad                       = "stun",
+    kez_talon_toss                         = "silence",
+    kez_talon_toss_ad                      = "silence",
+    kunkka_ghostship                       = "stun",
+    kunkka_tidal_wave                      = "forced_move",
+    kunkka_torrent                         = "stun",
+    kunkka_x_marks_the_spot                = "forced_move",  -- [VERIFY] the return teleport
+    largo_catchy_lick                      = "forced_move",  -- [VERIFY] a short pull (235-325)
+    largo_frogstomp                        = "stun",
+    legion_commander_duel                  = "taunt",
+    leshrac_split_earth                    = "stun",
+    lich_sinister_gaze                     = "taunt",
+    lina_light_strike_array                = "stun",
+    lion_impale                            = "stun",
+    lion_voodoo                            = "hex",
+    luna_lucent_beam                       = "stun",
+    magnataur_horn_toss                    = "stun",
+    magnataur_reverse_polarity             = "stun",
+    magnataur_shockwave                    = "forced_move",
+    magnataur_skewer                       = "forced_move",
+    marci_grapple                          = "forced_move",
+    mars_gods_rebuke                       = "forced_move",
+    mars_spear                             = "stun",
+    medusa_gorgon_grasp                    = "stun",  -- [VERIFY] no disable key in the KV; filed hard_disable
+    meepo_megameepo                        = "forced_move",
+    mirana_arrow                           = "stun",
+    monkey_king_boundless_strike           = "stun",
+    morphling_adaptive_strike_agi          = "stun",
+    mud_golem_hurl_big_boulder             = "stun",
+    mud_golem_hurl_boulder                 = "stun",
+    muerta_dead_shot                       = "fear",
+    muerta_parting_shot                    = "forced_move",  -- [VERIFY] not in her base kit (shard)
+    muerta_spectral_slug                   = "forced_move",
+    muerta_the_calling                     = "silence",
+    naga_siren_reel_in                     = "forced_move",
+    naga_siren_reel_in_ad                  = "forced_move",
+    naga_siren_song_of_the_siren           = "sleep",
+    necrolyte_reapers_scythe               = "stun",
+    nevermore_requiem                      = "fear",
+    night_stalker_crippling_fear           = "silence",
+    nyx_assassin_impale                    = "stun",
+    nyx_assassin_spiked_carapace           = "stun",
+    obsidian_destroyer_astral_imprisonment = "hidden",
+    ogre_bruiser_ogre_smash                = "stun",
+    ogre_magi_fireblast                    = "stun",
+    ogre_magi_unrefined_fireblast          = "stun",
+    pangolier_gyroshell                    = "stun",
+    pangolier_rollup                       = "stun",
+    primal_beast_onslaught                 = "stun",
+    primal_beast_pulverize                 = "stun",
+    primal_beast_rock_throw                = "stun",
+    puck_dream_coil                        = "stun",
+    puck_waning_rift                       = "silence",
+    pudge_dismember                        = "stun",
+    pudge_meat_hook                        = "forced_move",
+    queenofpain_sonic_wave                 = "forced_move",
+    rattletrap_hookshot                    = "stun",
+    rattletrap_power_cogs                  = "forced_move",
+    riki_smoke_screen                      = "silence",
+    ringmaster_summon_unicycle             = "forced_move",  -- [VERIFY] a 50 knockback
+    ringmaster_tame_the_beasts             = "fear",
+    ringmaster_wheel                       = "stun",
+    roshan_grab_and_throw                  = "stun",
+    rubick_telekinesis                     = "stun",
+    sandking_burrowstrike                  = "stun",
+    shadow_demon_disruption                = "hidden",
+    shadow_shaman_shackles                 = "stun",
+    shadow_shaman_voodoo                   = "hex",
+    silencer_global_silence                = "silence",
+    silencer_last_word                     = "silence",
+    skeleton_king_hellfire_blast           = "stun",
+    skywrath_mage_ancient_seal             = "silence",
+    slardar_slithereen_crush               = "stun",
+    snapfire_firesnap_cookie               = "stun",
+    snapfire_spit_creep                    = "stun",
+    sniper_concussive_grenade              = "forced_move",
+    spirit_breaker_charge_of_darkness      = "stun",
+    spirit_breaker_nether_strike           = "stun",
+    storm_spirit_electric_vortex           = "forced_move",
+    sven_storm_bolt                        = "stun",
+    techies_suicide                        = "stun",
+    terrorblade_terror_wave                = "fear",
+    tidehunter_ravage                      = "stun",
+    tiny_avalanche                         = "stun",
+    tiny_toss                              = "forced_move",
+    tusk_snowball                          = "stun",
+    tusk_walrus_punch                      = "stun",
+    vengefulspirit_magic_missile           = "stun",
+    vengefulspirit_nether_swap             = "forced_move",  -- [VERIFY] an instant swap of places
+    visage_stone_form_self_cast            = "stun",
+    visage_summon_familiars_stone_form     = "stun",
+    void_spirit_aether_remnant             = "forced_move",
+    warlock_rain_of_chaos                  = "stun",
+    windrunner_shackleshot                 = "stun",
+    winter_wyvern_winters_curse            = "stun",
+    witch_doctor_paralyzing_cask           = "stun",
+    zuus_lightning_bolt                    = "stun",
+}
+
+---The kind of effect with which an ability ends a channel ("stun", "hex",
+---"sleep", "fear", "taunt", "silence", "forced_move", "hidden"), or nil when
+---it does not end one or is not listed. Pure.
+---@param ability_name string|nil
+---@return string|nil
+function ThreatData.BreaksChannel(ability_name)
+    if type(ability_name) ~= "string" then return nil end
+    return ThreatData.BREAKS_CHANNEL[ability_name]
 end
 
 return ThreatData
