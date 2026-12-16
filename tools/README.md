@@ -13,6 +13,14 @@ the Bex & Bogg brain repository (`PirucaxD/bex-hero-brain`). Shared lib
 changes are made there first and then copied here whole, never edited in
 place, so the two copies stay comparable file by file.
 
+A few files here are this repository's own: `check_probe.lua`,
+`r_gate_report.lua`, the scenarios in `verify_scenarios.lua`, and the two
+Sniper checks at the end of `run_tests.lua`. Keep them when the shared lib
+is copied over again.
+
+None of these tools belong in the game's scripts folder: the framework
+loads every `.lua` file it finds there.
+
 ## The test runner: `run_tests.lua`
 
 ```
@@ -109,12 +117,58 @@ every modifier name seen, which is how unknown threat names get found.
 `--aggression-report` and `--defense-report` read Sniper's `cast_outcome`
 and `save_outcome` lines.
 
-## `verify_scenarios.lua`
+## Demo and lobby checks: `verify_scenarios.lua`
 
 ```
-lua5.4 tools/verify_scenarios.lua bara_charge_1v1 "<cheat_dir>/debug.log"
+lua5.4 tools/verify_scenarios.lua
+lua5.4 tools/verify_scenarios.lua combo_dispatch_basic "<cheat_dir>/debug.log"
+lua5.4 tools/verify_scenarios.lua q08_hook "<cheat_dir>/debug.log"
 ```
 
-Checks a log for the behaviors a demo game should show. UCZone has no
-programmable demo runner, so the loop is: play the scenario, then run this
-over the log. Run it with no argument for the list of scenarios.
+Checks a log for the lines a demo or lobby scenario should leave behind.
+UCZone has no programmable demo runner, so the loop is: play the scenario,
+then run this over the log. With no argument it lists the scenarios, each
+with the first line of what to play.
+
+Two families live in the file. The brain's regression scenarios
+(`bara_charge_1v1`, `combo_dispatch_basic`, `combo_teamfight`, ...) hold
+the log line that proves a fix, so a later build that stops writing it
+fails loudly. The probe scenarios (`probe_boot`, `q01_rate` to
+`q24_ally_disable`, `shot_distances`, `shot_barriers`, `kill_refund`,
+`zone_ticks`, `zone_stack`) pair with `probes/SniperProbe.lua`: each checks
+that the run produced the lines its question needs and prints them under
+the result. A `count` line never fails. It is there for questions where
+either outcome is the answer, such as whether the brain sees a Hook at all.
+
+This file holds Sniper's scenarios and differs from the Bex copy.
+
+## Why Assassinate did not fire: `r_gate_report.lua`
+
+```
+lua5.4 tools/r_gate_report.lua "<cheat_dir>/debug.log"
+lua5.4 tools/r_gate_report.lua --self-test
+```
+
+While the combo key is held, the starter and the teamfight tick log the
+gates of the Assassinate decision on every evaluation. For the evaluations
+where R was not picked, the report names the first closed gate in the
+order `starter_tick` reads them, counts the ones where a single gate stood
+in the way, and for a lone `r_kill=n` shows how far the kill was against
+the 100 HP overkill buffer (`--buffer=N` tries another). It also counts
+holds that never saw R, heavy starter refusals and `r_abort` reasons. Idle
+starter lines are written at verbosity 3 only, so run the brain at 3 for a
+full count.
+
+## The lobby probe, offline: `check_probe.lua`
+
+```
+lua5.4 tools/check_probe.lua
+lua5.4 tools/check_probe.lua --log=probe.log
+```
+
+Runs `probes/SniperProbe.lua` against a small mock of the engine API and
+checks the lines it writes: every hook returns what the framework needs,
+each probe group logs what its questions need, and an engine call that
+throws or returns the wrong type costs a line of data, never the script.
+`--log` writes the lines in the game's log format, so `verify_scenarios.lua`
+can be tried on them before a lobby session.

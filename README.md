@@ -211,6 +211,7 @@ Sniper/
   Sniper.lua            the brain (one file, ~10k lines)
   LIQUIPEDIA_REF.md     Sniper ability reference (cast points, ranges, CDs)
 lib/                    shared Lua libraries (see "The library set")
+probes/                 lobby measuring scripts, not part of the brain
 tools/                  KV-data generators + log/test tooling
 COMBO_PATTERN.md        the offensive combo/sequence dispatch pattern
 DEFENSE_PATTERN.md      the defensive save-layer pattern
