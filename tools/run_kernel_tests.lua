@@ -529,6 +529,454 @@ describe("Sniper/shot - TalentInValue settles one fact at run time", function()
     end)
 end)
 
+---------------------------------------------------------------- zone ---
+
+local Zone = require("Sniper.zone")
+
+-- Level 3 Shrapnel, as the rebuild decision's check had it. `o` overrides.
+local function rules(o)
+    local R = { radius = 450, slow = 20, dps = 60, duration = 10, linger = 2, tick = 1, first_tick = 0 }
+    for k, v in pairs(o or {}) do R[k] = (v ~= NONE) and v or nil end
+    return R
+end
+
+local function snap_to(v, step) return math.floor(v / step + 0.5) * step end
+
+-- A random hero near (0, 0), the same way every run.
+local STATES = { "moving", "fleeing", "held", "standing" }
+local function random_hero(r, spread)
+    local st = STATES[math.floor(r(1, 5))]
+    local sp = r(250, 450)
+    local a = r(0, 2 * math.pi)
+    local h = { x = r(-spread, spread), y = r(-spread, spread), speed = sp, state = st,
+                away = { x = math.cos(a), y = math.sin(a) }, need = math.floor(r(1, 4)) }
+    if st == "moving" or st == "fleeing" then h.vx, h.vy = sp * math.cos(a), sp * math.sin(a) end
+    if st == "held" then h.hold = snap_to(r(0.3, 3), 0.01) end
+    return h
+end
+
+-- A random question for the planner. Fights get two to four heroes.
+local PURPOSES = { "chase", "hold", "finish", "fight" }
+local function random_question(r)
+    local lvl = math.floor(r(1, 5))
+    local R = rules({ radius = ({ 400, 425, 450, 475 })[lvl], slow = ({ 10, 15, 20, 25 })[lvl],
+                      dps = ({ 30, 45, 60, 75 })[lvl] })
+    local purpose = PURPOSES[math.floor(r(1, 5))]
+    local me = { x = r(-1500, 1500), y = r(-1500, 1500) }
+    local targets = {}
+    local k = (purpose == "fight") and math.floor(r(2, 5)) or 1
+    for i = 1, k do targets[i] = random_hero(r, (purpose == "fight") and 600 or 300) end
+    return { purpose = purpose, me = me, range = 1800, arm = r(1.5, 1.9), rules = R, targets = targets }
+end
+
+describe("Sniper/zone - the decision doc's check, reproduced", function()
+    -- checks/shrap_sim.py of the rebuild decision (16 Dec 2026) printed this
+    -- table: damage ticks / seconds slowed for a hero at 350 speed against
+    -- level 3 Shrapnel armed 1.5 s after the order, for four placements and
+    -- five things he can do. The ticks must match exactly. Its clock steps
+    -- 0.01 s and the table shows one decimal, so the slow gets 0.05 s.
+    local R = rules()
+    local runner = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
+    local stander = { x = 0, y = 0, speed = 350, state = "standing", away = { x = 1, y = 0 } }
+    local columns = {
+        { "runs on", runner, "on" },
+        { "stops at 0.5 s", runner, "stop" },
+        { "turns 90 at 0.5 s", runner, "left" },
+        { "turns back at 0.5 s", runner, "back" },
+        { "stands, walks off at arming", stander, "go" },
+    }
+    local rows = {
+        { "on his feet", 0, { { 0, 0.0 }, { 11, 10.0 }, { 1, 2.2 }, { 1, 3.0 }, { 2, 3.6 } } },
+        { "lead 0.5 s (v6.15.109)", 175, { { 1, 2.4 }, { 11, 10.0 }, { 1, 2.4 }, { 1, 2.4 }, { 3, 4.2 } } },
+        { "lead 1.5 s (today)", 525, { { 2, 3.6 }, { 11, 10.0 }, { 0, 0.0 }, { 0, 0.0 }, { 3, 5.2 } } },
+        { "ahead, he enters at the near edge", 915, { { 4, 5.0 }, { 0, 0.0 }, { 0, 0.0 }, { 0, 0.0 }, { 3, 5.2 } } },
+    }
+    for _, row in ipairs(rows) do
+        it(row[1], function()
+            for i, col in ipairs(columns) do
+                local ticks, slow = Zone.Deliver(row[2], 0, col[2], R, 1.5, { move = col[3] })
+                assert_eq(ticks, row[3][i][1], col[1] .. ", ticks")
+                assert_near(slow, row[3][i][2], 0.05, col[1] .. ", seconds slowed")
+            end
+        end)
+    end
+end)
+
+-- The brute force for the walk: a plain clock that steps dt from 0 to the
+-- zone's end and asks "inside?" at every step. No events, no early way out.
+-- The random cases put arming, the ticks and every change of mind on the
+-- step grid, so a tick is looked at on the moment it fires.
+local function clock_walk(cx, cy, h, move, R, arm, live, dt)
+    local sh = Zone.SHAPES[move]
+    local at = math.huge
+    if sh[4] == true then at = Zone.TURN_AT elseif sh[4] == false then at = (h.state == "held") and h.hold or arm end
+    local hx, hy
+    local v = math.sqrt((h.vx or 0) ^ 2 + (h.vy or 0) ^ 2)
+    if v > 1e-6 then hx, hy = h.vx / v, h.vy / v else hx, hy = h.away.x, h.away.y end
+    local c, s = math.cos(sh[3]), math.sin(sh[3])
+    local ax, ay = hx * c - hy * s, hx * s + hy * c
+    local x, y = h.x, h.y
+    local t_end = arm + R.duration
+    local n = math.floor(t_end / dt + 0.5)
+    local t0 = arm + R.first_tick
+    local ticks, slowed, k_tick = 0, 0, 0
+    local new_until, old_until = -math.huge, -math.huge
+    for k = 0, n do
+        local now = k * dt
+        local after = now >= at - dt / 2
+        local walks, dx, dy = sh[1], hx, hy
+        if after then walks, dx, dy = sh[2], ax, ay end
+        local inside = now >= arm - dt / 2 and (x - cx) ^ 2 + (y - cy) ^ 2 <= R.radius ^ 2
+        local in_old = false
+        for _, z in ipairs(live or {}) do
+            if now >= z.from - dt / 2 and now <= z.to + dt / 2 and (x - z.x) ^ 2 + (y - z.y) ^ 2 <= z.r ^ 2 then
+                in_old = true
+            end
+        end
+        if inside then new_until = now + R.linger end
+        if in_old then old_until = now + R.linger end
+        local tk = t0 + k_tick * R.tick
+        if tk <= t_end + dt / 2 and math.abs(now - tk) < dt / 2 then
+            if inside and (R.stack or not in_old) then ticks = ticks + 1 end
+            k_tick = k_tick + 1
+        end
+        if k == n then break end
+        local by_new, by_old = now < new_until, now < old_until
+        if by_new and not by_old then slowed = slowed + dt end
+        if walks then
+            local sp = h.speed * ((by_new or by_old) and (1 - R.slow / 100) or 1)
+            x, y = x + dx * sp * dt, y + dy * sp * dt
+        end
+    end
+    return ticks, slowed
+end
+
+describe("Sniper/zone - the walk is exact", function()
+    it("matches a 2 ms clock on 70 random zones, every way of moving", function()
+        local r = rng(31)
+        local runs, worst = 0, 0
+        for _ = 1, 70 do
+            local R = rules({ radius = ({ 400, 425, 450, 475 })[math.floor(r(1, 5))] })
+            if r() < 0.3 then R.tick = 0.5 end
+            if r() < 0.2 then R.first_tick = 0.25 end
+            if r() < 0.3 then R.stack = true end
+            local h = random_hero(r, 400)
+            local live
+            if r() < 0.4 then
+                live = {}
+                for _ = 1, math.floor(r(1, 3)) do
+                    local from = snap_to(r(-3, 2), 0.01)
+                    live[#live + 1] = { x = r(-500, 500), y = r(-500, 500), r = 450, from = from,
+                                        to = from + snap_to(r(2, 9), 0.01) }
+                end
+            end
+            local arm = snap_to(r(1.2, 2.0), 0.01)
+            local cx, cy = r(-700, 700), r(-700, 700)
+            for _, m in ipairs(Zone.MOVES[h.state]) do
+                local a, b = Zone.Deliver(cx, cy, h, R, arm, { move = m[1], live = live })
+                local a2, b2 = clock_walk(cx, cy, h, m[1], R, arm, live, 0.002)
+                runs = runs + 1
+                assert_eq(a, a2, "ticks, " .. h.state .. " " .. m[1])
+                worst = math.max(worst, math.abs(b - b2))
+            end
+        end
+        assert_true(runs > 250, "too few runs")
+        assert_true(worst <= 0.01, string.format("seconds slowed off by %.4f", worst))
+    end)
+
+    it("a hero who stays inside the whole life takes every tick, blurred or not", function()
+        local h = { x = 0, y = 0, speed = 300, state = "standing", away = { x = 1, y = 0 } }
+        for _, blur in ipairs({ 0, 0.15, 0.4 }) do
+            local ticks, slow = Zone.Deliver(0, 0, h, rules(), 1.6, { move = "still", blur = blur })
+            assert_near(ticks, 11, 1e-9, "ticks with blur " .. blur)
+            assert_near(slow, 10, 1e-9, "slow with blur " .. blur)
+        end
+    end)
+
+    it("blur turns a count that jumps into a value that slides", function()
+        -- Slide the zone along a runner's path one unit at a time. The exact
+        -- count jumps by whole ticks; the blurred one moves by a sliver.
+        local h = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
+        local jumps, biggest = 0, 0
+        local prev_e, prev_b
+        for cx = 400, 1400 do
+            local e = Zone.Deliver(cx, 0, h, rules(), 1.5, { move = "on" })
+            local b = Zone.Deliver(cx, 0, h, rules(), 1.5, { move = "on", blur = 0.15 })
+            if prev_e and e ~= prev_e then jumps = jumps + 1 end
+            if prev_b then biggest = math.max(biggest, math.abs(b - prev_b)) end
+            prev_e, prev_b = e, b
+        end
+        assert_true(jumps >= 2, "the exact count should jump along the path")
+        assert_true(biggest < 0.05, string.format("blurred value moved %.3f in one unit", biggest))
+    end)
+
+    it("a live zone blocks the new one's ticks until stacking is measured", function()
+        -- He stands in a zone that lives until 6 s from now. The new zone on
+        -- him arms at 1.5 s and ticks at 1.5, 2.5 ... 11.5: the five before
+        -- 6 s land while he stands in the old one. The new zone's own slow
+        -- starts to count once the old one's slow has worn off, at 8 s.
+        local h = { x = 0, y = 0, speed = 300, state = "standing", away = { x = 1, y = 0 } }
+        local live = { { x = 0, y = 0, r = 450, from = -2, to = 6 } }
+        local ticks, slow = Zone.Deliver(0, 0, h, rules(), 1.5, { move = "still", live = live })
+        assert_eq(ticks, 6, "ticks without stacking")
+        assert_near(slow, 3.5, 1e-9, "slow the new zone adds")
+        ticks = Zone.Deliver(0, 0, h, rules({ stack = true }), 1.5, { move = "still", live = live })
+        assert_eq(ticks, 11, "ticks with stacking")
+    end)
+end)
+
+describe("Sniper/zone - velocity over a time window", function()
+    -- A hero walking (300, -120) for one second, read by a script called
+    -- `rate` times a second. `step` hands out positions in 30 Hz steps, the
+    -- way a 30 Hz server would; `noise` adds up to that many units.
+    local function walk(rate, o)
+        local track, t = {}, o.phase or 0
+        while t <= 1 + 1e-9 do
+            local ts = o.step and math.floor(t * 30 + 1e-9) / 30 or t
+            local nx, ny = 0, 0
+            if o.noise then nx, ny = o.r(-o.noise, o.noise), o.r(-o.noise, o.noise) end
+            Zone.Track(track, t, 100 + 300 * ts + nx, 200 - 120 * ts + ny)
+            t = t + 1 / rate
+        end
+        return track, t - 1 / rate
+    end
+    -- v6's reading: the first and the last of its five samples
+    local function v6_reading(track)
+        local a, b = track[#track - 4], track[#track]
+        return (b.x - a.x) / (b.t - a.t)
+    end
+
+    it("the same walk reads the same from 15 to 144 calls a second", function()
+        for _, rate in ipairs({ 15, 20, 30, 45, 60, 90, 120, 144 }) do
+            for _, step in ipairs({ false, true }) do
+                for k = 0, 4 do
+                    local track, now = walk(rate, { step = step, phase = k * 0.0037 })
+                    local vx, vy = Zone.Velocity(track, now)
+                    local how = string.format("%d calls a second%s", rate, step and ", 30 Hz steps" or "")
+                    assert_near(vx, 300, 10, how .. ", vx")
+                    assert_near(vy, -120, 10, how .. ", vy")
+                end
+            end
+        end
+    end)
+
+    it("v6's five samples swing as the call rate climbs; the window holds", function()
+        -- At 144 calls a second five samples span 28 ms, less than one 30 Hz
+        -- step, so the reading is either nothing or double. Noise of 4 units
+        -- does the same at any high rate. The window keeps 0.3 s whatever
+        -- the rate.
+        local worst_step = 0
+        for k = 0, 9 do
+            local track = walk(144, { step = true, phase = k * 0.0037 })
+            worst_step = math.max(worst_step, math.abs(v6_reading(track) - 300))
+        end
+        assert_true(worst_step >= 150, string.format("v6 at 144 calls, 30 Hz steps: off by %.0f", worst_step))
+        local r = rng(41)
+        for _, rate in ipairs({ 60, 120, 144 }) do
+            local worst_v6, worst_new = 0, 0
+            for _ = 1, 20 do
+                local track, now = walk(rate, { noise = 4, r = r })
+                worst_v6 = math.max(worst_v6, math.abs(v6_reading(track) - 300))
+                worst_new = math.max(worst_new, math.abs(Zone.Velocity(track, now) - 300))
+            end
+            assert_true(worst_v6 >= 75, string.format("v6 at %d calls with noise: off by only %.0f", rate, worst_v6))
+            assert_true(worst_new <= 25, string.format("the window at %d calls with noise: off by %.0f", rate, worst_new))
+        end
+    end)
+
+    it("a silence longer than the gap restarts the track", function()
+        local track = {}
+        for i = 0, 10 do Zone.Track(track, i / 30, i * 10, 0) end
+        Zone.Track(track, 10 / 30 + 0.4, 200, 0)
+        assert_eq(#track, 1, "samples kept")
+        assert_eq(Zone.Velocity(track, 10 / 30 + 0.4), nil, "no reading from one sample")
+    end)
+
+    it("a jump no walk can make restarts the track (Blink, a teleport)", function()
+        local track = {}
+        for i = 0, 10 do Zone.Track(track, i / 30, i * 10, 0) end
+        Zone.Track(track, 11 / 30, 1200, 0)
+        assert_eq(#track, 1, "samples kept")
+    end)
+
+    it("under 60 units a second he stands", function()
+        local track = {}
+        for i = 0, 15 do Zone.Track(track, i / 30, i * 40 / 30, 0) end
+        local vx, vy = Zone.Velocity(track, 15 / 30)
+        assert_eq(vx, 0, "vx"); assert_eq(vy, 0, "vy")
+    end)
+
+    it("too short or too old: no reading", function()
+        local track = {}
+        Zone.Track(track, 0, 0, 0); Zone.Track(track, 0.05, 15, 0)
+        assert_eq(Zone.Velocity(track, 0.05), nil, "50 ms of samples")
+        for i = 2, 10 do Zone.Track(track, i * 0.05, i * 15, 0) end
+        assert_true(Zone.Velocity(track, 0.5) ~= nil, "a good track reads")
+        assert_eq(Zone.Velocity(track, 0.5 + 0.3), nil, "a track 0.3 s old")
+    end)
+
+    it("the track keeps only the window", function()
+        local track = {}
+        for i = 0, 120 do Zone.Track(track, i / 60, i, 0) end
+        assert_true(track[1].t >= 2 - Zone.TRACK.window - 1e-9, "an old sample was kept")
+    end)
+end)
+
+describe("Sniper/zone - the planner, by purpose", function()
+    local me = { x = -600, y = 0 }
+
+    it("chase: ahead of a runner, so he crosses the zone, and above today's rule", function()
+        local h = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "fleeing" }
+        local q = { purpose = "chase", me = me, range = 1800, arm = 1.7, rules = rules(), targets = { h } }
+        local plan = Zone.Plan(q)
+        assert_true(plan.x > 350 * 1.7, "the zone should sit past where he is at arming")
+        local ticks = Zone.Deliver(plan.x, plan.y, h, rules(), 1.7, { move = "on" })
+        assert_true(ticks >= 3, "if he keeps running he should take three ticks or more")
+        assert_true(plan.value > Zone.Score(q, 350 * 1.5, 0), "today's rule should not beat the plan")
+    end)
+
+    it("hold: on a hero held past arming, leaning toward his way out", function()
+        local h = { x = 100, y = 50, speed = 320, state = "held", hold = 2.5, away = { x = 0, y = 1 } }
+        local q = { purpose = "hold", me = me, range = 1800, arm = 1.7, rules = rules(), targets = { h } }
+        local plan = Zone.Plan(q)
+        assert_true((plan.x - h.x) ^ 2 + (plan.y - h.y) ^ 2 <= (450 - 100) ^ 2, "he should be well inside at arming")
+        assert_true(plan.y > h.y, "the zone should lean the way he will walk out")
+        assert_true(plan.per[1].ticks >= 3, "he should take at least three ticks")
+    end)
+
+    it("finish: ticks past the ones he needs are worth nothing", function()
+        local h = { x = 0, y = 0, speed = 300, state = "standing", away = { x = 1, y = 0 }, need = 2 }
+        Zone.MOVES.pinned = { { "still", 1 } }
+        h.state = "pinned"
+        local q = { purpose = "finish", me = me, range = 1800, arm = 1.7, rules = rules(), targets = { h } }
+        local value = Zone.Score(q, 0, 0)
+        Zone.MOVES.pinned = nil
+        -- two ticks, and a tenth of the 10 s he is slowed
+        assert_near(value, 2 + 0.1 * 10, 1e-9, "finish value")
+    end)
+
+    it("fight: covers the three who stand together, not the one far away", function()
+        local hs = {
+            { x = 0, y = 0, speed = 300, state = "standing", away = { x = 1, y = 0 } },
+            { x = 250, y = 100, speed = 300, state = "standing", away = { x = 0, y = 1 } },
+            { x = 100, y = -220, speed = 300, state = "standing", away = { x = 0, y = -1 } },
+            { x = 1400, y = 900, speed = 300, state = "standing", away = { x = 1, y = 0 } },
+        }
+        local q = { purpose = "fight", me = me, range = 1800, arm = 1.7, rules = rules(), targets = hs }
+        local plan = Zone.Plan(q)
+        for i = 1, 3 do
+            assert_true((plan.x - hs[i].x) ^ 2 + (plan.y - hs[i].y) ^ 2 <= 450 ^ 2, "hero " .. i .. " is outside")
+        end
+        assert_near(plan.per[4].ticks, 0, 1e-9, "the far hero")
+    end)
+
+    it("a hero out of range gets a zone at the edge of the range", function()
+        local h = { x = 1500, y = 0, vx = 300, vy = 0, speed = 300, state = "fleeing" }
+        local q = { purpose = "chase", me = me, range = 1800, arm = 1.7, rules = rules(), targets = { h } }
+        local plan = Zone.Plan(q)
+        local d = math.sqrt((plan.x - me.x) ^ 2 + (plan.y - me.y) ^ 2)
+        assert_true(d <= 1800 + 1e-6, string.format("cast at %.1f, past the range", d))
+    end)
+
+    it("nothing to plan: no answer", function()
+        assert_eq(Zone.Plan({ purpose = "chase", me = me, arm = 1.7, rules = rules(), targets = {} }), nil)
+        assert_eq(Zone.Plan({ purpose = "chase", me = me, arm = 1.7, targets = { { x = 0, y = 0 } } }), nil)
+        assert_eq(Zone.Plan({ purpose = "nonsense", me = me, arm = 1.7, rules = rules(), targets = { { x = 0, y = 0 } } }), nil)
+    end)
+
+    it("the same question gets the same spot", function()
+        local r = rng(51)
+        for _ = 1, 10 do
+            local q = random_question(r)
+            local a, b = Zone.Plan(q), Zone.Plan(q)
+            assert_eq(a.x, b.x, "x"); assert_eq(a.y, b.y, "y"); assert_eq(a.value, b.value, "value")
+        end
+    end)
+end)
+
+describe("Sniper/zone - the planner against brute force", function()
+    -- The grid search scores every spot 75 units apart over the whole cast
+    -- range, about 1,800 of them per question. The planner scores a few
+    -- hundred. On a smooth hill the climb ends past the grid's best, so a
+    -- ratio over 1 is common; the hills it misses are narrow ridges, and
+    -- the bounds say how often and by how much.
+    it("lands at or near the grid's best on 60 random questions", function()
+        local r = rng(61)
+        local ratios = {}
+        for _ = 1, 60 do
+            local q = random_question(r)
+            local plan = Zone.Plan(q)
+            local best = 0
+            for gx = q.me.x - 1800, q.me.x + 1800, 75 do
+                for gy = q.me.y - 1800, q.me.y + 1800, 75 do
+                    if (gx - q.me.x) ^ 2 + (gy - q.me.y) ^ 2 <= 1800 ^ 2 then
+                        best = math.max(best, Zone.Score(q, gx, gy))
+                    end
+                end
+            end
+            ratios[#ratios + 1] = (best > 0) and plan.value / best or 1
+        end
+        table.sort(ratios)
+        local below = 0
+        for _, v in ipairs(ratios) do if v < 0.95 then below = below + 1 end end
+        print(string.format("        worst %.3f, median %.3f, %d of %d under 0.95", ratios[1], ratios[30], below, #ratios))
+        assert_true(ratios[1] >= 0.85, "worst case")
+        assert_true(ratios[30] >= 0.995, "median")
+        assert_true(below <= 3, "too many under 0.95")
+    end)
+
+    it("never below today's rule, judged by its own beliefs", function()
+        -- The rebuild decision asks that the planner be compared with
+        -- today's rule in simulation before it ships. This is that
+        -- comparison, with the planner's own weights on how heroes move, so
+        -- it proves the search, not the weights. Field tests 3 and 4 judge
+        -- the weights.
+        local r = rng(71)
+        local sum_plan, sum_today = 0, 0
+        for _ = 1, 80 do
+            local q = random_question(r)
+            if q.purpose ~= "fight" then
+                local h = q.targets[1]
+                local lx, ly = h.x + (h.vx or 0) * 1.5, h.y + (h.vy or 0) * 1.5
+                local dx, dy = lx - q.me.x, ly - q.me.y
+                local d = math.sqrt(dx * dx + dy * dy)
+                if d > q.range then lx, ly = q.me.x + dx / d * q.range, q.me.y + dy / d * q.range end
+                local today = Zone.Score(q, lx, ly)
+                local plan = Zone.Plan(q)
+                assert_true(plan.value >= today - 1e-9, "the plan fell below today's rule")
+                sum_plan, sum_today = sum_plan + plan.value, sum_today + today
+            end
+        end
+        print(string.format("        planner %.2f against today's %.2f on average (x%.2f)",
+            sum_plan / 60, sum_today / 60, sum_plan / sum_today))
+    end)
+end)
+
+describe("Sniper/zone - live zones and charges", function()
+    it("the ledger hands out live zones in times from now and forgets ended ones", function()
+        local ledger = {}
+        Zone.Remember(ledger, 0, 0, 450, 100.0, 110.0)
+        Zone.Remember(ledger, 500, 0, 450, 104.0, 114.0)
+        local live = Zone.Live(ledger, 103.0)
+        assert_eq(#live, 2, "both live")
+        local found
+        for _, z in ipairs(live) do if z.x == 500 then found = z end end
+        assert_near(found.from, 1.0, 1e-9, "arms in 1 s"); assert_near(found.to, 11.0, 1e-9, "ends in 11 s")
+        live = Zone.Live(ledger, 111.0)
+        assert_eq(#live, 1, "the first one ended")
+        assert_eq(#ledger, 1, "and the ledger forgot it")
+    end)
+
+    it("a charge is spent only on a zone worth one", function()
+        local good, poor = { value = 3.0 }, { value = 0.4 }
+        assert_true(Zone.Worth(good, 2), "a good zone with charges")
+        assert_false(Zone.Worth(poor, 2), "a zone under one tick")
+        assert_false(Zone.Worth(good, 0), "no charges")
+        assert_false(Zone.Worth(nil, 3), "no plan")
+        assert_false(Zone.Worth(good, 1, { min_value = 1, keep = 1 }), "the last charge kept")
+    end)
+end)
+
 ------------------------------------------------------------------ report ---
 
 print()
