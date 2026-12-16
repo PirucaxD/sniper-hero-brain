@@ -29,6 +29,10 @@
 --   no_event     no line of the event
 --   no_event_raw no line holding this text anywhere (Lua errors are not
 --                event lines, so they are matched as plain text)
+--   timeline     never fails: the lines of all the listed events in log
+--                order, for reading what the brain did against what the
+--                probe saw (brain lines carry no clock, so order is all
+--                there is)
 -- `show = N` prints up to N of the matching lines under the result.
 
 local DEFAULT_LOG = [[C:\Umbrella\debug.log]]
@@ -65,6 +69,17 @@ local function matching(log, a)
     local out = {}
     for _, line in ipairs(log) do
         if line_matches(line, a) then out[#out + 1] = line end
+    end
+    return out
+end
+
+-- Lines of any of the listed events, in log order.
+local function matching_any(log, events)
+    local out = {}
+    for _, line in ipairs(log) do
+        for _, e in ipairs(events) do
+            if line_matches(line, e) then out[#out + 1] = line; break end
+        end
     end
     return out
 end
@@ -581,8 +596,16 @@ the setup allows (lvl= on the lines). Read the t= of each mark on the target
 (probe_anim unit=tusk), the launch (probe_proj) and the hit (probe_proj_end);
 when Tusk gets modifier_tusk_snowball_movement (probe_mod_hero unit=tusk);
 and the roll's speed: spd= at the launch, spd= every half second on
-probe_mover, avg= on probe_proj_end. From v6.15.298 the Snowball at the ally
-spends nothing of his: no layer2_save.
+probe_mover, avg= on probe_proj_end.
+From v6.15.298 the mark on Sniper arms one save (tusk_snowball_armed):
+rolling=n means the mark came before the roll, rolling=y with a small dist=
+that it came only at the hit. The save goes as the ball arrives
+(armed_threat_fire key=tusk_snowball, with dist= still timed at v6's 1,200 a
+second, then layer2_save intent=armed_tusk_snowball and save_outcome). The
+Snowball at the ally shows tusk_snowball_seen mark=n and no save. Up to 297
+the save went at the cast (layer2_save intent=gap_close_tusk_snowball or
+threat_modifier_tusk_snowball_target), for the ally's Snowball too when Tusk
+faced Sniper. The timeline at the end puts both in log order.
 ]],
         asserts = {
             { kind = "has_any", events = { { event = "probe_mod_me", kv = { "snowball" } },
@@ -591,7 +614,39 @@ spends nothing of his: no layer2_save.
             { kind = "count", event = "probe_proj_end", kv = { "ab=tusk_snowball" }, show = 4 },
             { kind = "count", event = "probe_anim", kv = { "unit=tusk" }, show = 4 },
             { kind = "count", event = "probe_mover", kv = { "unit=tusk" }, show = 8 },
-            { kind = "count", event = "layer2_save", show = 3 },
+            -- v6.15.298 and later
+            { kind = "count", event = "tusk_snowball_armed", show = 6 },
+            { kind = "count", event = "tusk_snowball_seen", show = 6 },
+            { kind = "count", event = "armed_threat_started", kv = { "key=tusk_snowball" }, show = 4 },
+            { kind = "count", event = "armed_threat_start_unseen", kv = { "key=tusk_snowball" }, show = 2 },
+            { kind = "count", event = "armed_threat_fire", kv = { "key=tusk_snowball" }, show = 4 },
+            { kind = "count", event = "layer2_save", kv = { "intent=armed_tusk_snowball" }, show = 4 },
+            { kind = "count", event = "save_outcome", kv = { "threat=modifier_tusk_snowball_target" }, show = 4 },
+            { kind = "count", event = "snowball_waits_for_mark", show = 2 },
+            { kind = "count", event = "tusk_snowball_wait_caster", show = 2 },
+            { kind = "count", event = "tusk_snowball_mark_after_save", show = 2 },
+            { kind = "count", event = "tusk_snowball_cleared", show = 4 },
+            -- up to v6.15.297
+            { kind = "count", event = "layer2_save", kv = { "intent=gap_close_tusk_snowball" }, show = 3 },
+            { kind = "count", event = "layer2_save", kv = { "intent=threat_modifier_tusk_snowball_target" },
+              show = 3 },
+            { kind = "timeline", show = 80, events = {
+                { event = "probe_anim", kv = { "unit=tusk" } },
+                { event = "probe_mod_me", kv = { "snowball" } },
+                { event = "probe_mod_hero", kv = { "snowball" } },
+                { event = "probe_mover", kv = { "unit=tusk", "ev=start" } },
+                { event = "probe_mover", kv = { "unit=tusk", "ev=end" } },
+                { event = "probe_proj", kv = { "ab=tusk_snowball" } },
+                { event = "probe_proj_end", kv = { "ab=tusk_snowball" } },
+                { event = "tusk_snowball_armed" },
+                { event = "tusk_snowball_seen" },
+                { event = "armed_threat_started", kv = { "key=tusk_snowball" } },
+                { event = "armed_threat_start_unseen", kv = { "key=tusk_snowball" } },
+                { event = "armed_threat_fire", kv = { "key=tusk_snowball" } },
+                { event = "layer2_save" },
+                { event = "save_outcome", kv = { "snowball" } },
+                { event = "tusk_snowball_cleared" },
+            } },
         },
     },
 
@@ -708,13 +763,8 @@ for _, a in ipairs(scenario.asserts) do
             describe(a), #got, need))
         show_lines(got, a.show)
     elseif a.kind == "has_any" then
-        local got, names = {}, {}
+        local got, names = matching_any(log, a.events), {}
         for _, e in ipairs(a.events) do names[#names + 1] = describe(e) end
-        for _, line in ipairs(log) do
-            for _, e in ipairs(a.events) do
-                if line_matches(line, e) then got[#got + 1] = line; break end
-            end
-        end
         local ok = #got > 0
         if not ok then fail = fail + 1 end
         print(string.format("  [%s] has_any %s (count=%d)", ok and "PASS" or "FAIL",
@@ -739,6 +789,11 @@ for _, a in ipairs(scenario.asserts) do
         if not ok then fail = fail + 1 end
         print(string.format("  [%s] no_event_raw %s", ok and "PASS" or "FAIL", a.event))
         show_lines(got, 3)
+    elseif a.kind == "timeline" then
+        local got = matching_any(log, a.events)
+        print(string.format("  [INFO] timeline of %d events: %d lines%s", #a.events, #got,
+            #got > (a.show or 0) and string.format(", the first %d", a.show or 0) or ""))
+        show_lines(got, a.show)
     end
 end
 print(string.format("\n%d assertions, %d failures.", #scenario.asserts, fail))

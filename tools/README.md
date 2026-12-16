@@ -142,6 +142,9 @@ checks that the run produced the lines its question needs and prints them
 under the result.
 A `count` line never fails. It is there for questions where
 either outcome is the answer, such as whether the brain sees a Hook at all.
+A `timeline` never fails either: it prints the lines of several events in
+log order, so what the brain did can be read against what the probe saw
+(`tusk_snowball` ends with one).
 
 This file holds Sniper's scenarios and differs from the Bex copy.
 
