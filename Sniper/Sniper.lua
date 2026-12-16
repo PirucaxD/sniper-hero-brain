@@ -9410,19 +9410,26 @@ end
 -- ball is at; and the mark the Snowball puts on Sniper drew a second save
 -- at the cast, from the mark's own catalog row.
 -- That mark, modifier_tusk_snowball_target, arms it now. It lands as Tusk
--- starts the Snowball (Bex's field test 8 saw it just after the vision
--- mark, and Lina reads it as the cast), and Bex arms from it too. Tusk
--- then gathers for up to 3 s (snowball_windup, 7.42a data; he may launch
--- it sooner) before the ball rolls, and the roll is the modifier on him.
--- So the entry is not timed until he carries it: the ball has not set off
--- while he gathers, and a Tusk 400 away would pass for one about to land.
--- If the roll is not seen by SNOWBALL_ROLL_WAIT_S (Tusk in the fog, or a
--- name the game changed), the entry is timed anyway.
+-- casts, and Bex arms from it too. Tusk then gathers for up to 3 s
+-- (snowball_windup, 7.42a data; he may launch it sooner) before the ball
+-- rolls, so the entry is not timed until it does: while he gathers, his
+-- distance says nothing about when the ball lands, and a Tusk 400 away
+-- would pass for one about to.
+-- v6.15.302: the launch is read from Tusk leaving the spot he gathers on.
+-- 298 waited for the roll, the modifier on him, but the owner's test run
+-- showed Tusk carrying it from the cast, in the same tick as the mark,
+-- through a 2.9 s gather. The launch showed only as the ball's projectile
+-- and Tusk moving at 600 a second. So on 298 a Tusk who cast from within
+-- 600 would have drawn the save at the cast. The entry now starts once he
+-- has moved SNOWBALL_LAUNCH_MOVE from where he was first seen in the wait.
+-- If that is not seen by SNOWBALL_ROLL_WAIT_S (Tusk in the fog), the entry
+-- is timed anyway.
 state.SNOWBALL             = "modifier_tusk_snowball_movement"
 state.SNOWBALL_MARK        = "modifier_tusk_snowball_target"
 state.SNOWBALL_ROLL_WAIT_S = 3.5    -- the longest gather and a margin [GUESS]
+state.SNOWBALL_LAUNCH_MOVE = 50     -- [GUESS] more than a gather moves him
 
--- The enemy hero rolling a Snowball, or nil.
+-- The enemy hero carrying a Snowball's roll (from his cast on), or nil.
 state.snowball_carrier = function()
     local me = state.self_npc
     local heroes = Heroes.GetAll() or {}
@@ -9436,11 +9443,11 @@ state.snowball_carrier = function()
 end
 
 -- Arms the Snowball save for `caster`, the mark's caster. If the game names
--- none, the enemy hero rolling a Snowball stands in; while nobody rolls yet,
--- the roll arms it when it starts (OnModifierCreate). `from` is "mark" or
--- "carrier", for the log. One save a Snowball, as for the Charge: a second
--- mark from the same caster keeps the entry, and one after the save arms
--- nothing.
+-- none, the enemy hero carrying the roll stands in; when the mark comes
+-- first in the tick, the roll arms it as it lands (OnModifierCreate).
+-- `from` is "mark" or "carrier", for the log. One save a Snowball, as for
+-- the Charge: a second mark from the same caster keeps the entry, and one
+-- after the save arms nothing.
 state.arm_tusk_snowball = function(caster, mark, from)
     local me = state.self_npc
     if not me then return false end
@@ -9458,17 +9465,19 @@ state.arm_tusk_snowball = function(caster, mark, from)
         tlog(2, "tusk_snowball_mark_after_save", { caster = uname(caster), mark = mark })
         return false
     end
+    local fog = Entity.IsDormant(caster)
     tlog(1, "tusk_snowball_armed", {
         caster = uname(caster), mark = mark, from = from,
         dist = string.format("%.0f", dist_to(caster)),
-        rolling = NPC.HasModifier(caster, state.SNOWBALL) and "y" or "n",
-        fog = Entity.IsDormant(caster) and "y" or nil,
+        fog = fog and "y" or nil,
     })
     state.armed_threats["tusk_snowball"] = {
         caster       = caster,
         threat_mod   = state.SNOWBALL,
         mark         = mark,
-        start_mod    = state.SNOWBALL,
+        -- the spot he gathers on; from the fog, where he is first seen
+        start_pos    = (not fog) and Entity.GetAbsOrigin(caster) or nil,
+        start_move   = state.SNOWBALL_LAUNCH_MOVE,
         start_wait_s = state.SNOWBALL_ROLL_WAIT_S,
         armed_at     = now(),
         -- v6's timing, kept in this build: 0.5 s at 1,200 a second (v6.6),
@@ -9484,16 +9493,21 @@ state.arm_tusk_snowball = function(caster, mark, from)
 end
 
 -- v6.15.298: true while an armed entry waits for its caster to set off. An
--- entry with `start_mod` was armed before the run began (the Snowball, at
--- its cast): it is timed once the caster carries start_mod (Tusk's roll),
--- or once start_wait_s has passed without it. armed_threats_tick asks.
+-- entry with `start_move` was armed before the run began (the Snowball, at
+-- its cast): it is timed once the caster has moved start_move from
+-- start_pos (v6.15.302; Tusk leaving the spot he gathered on), or once
+-- start_wait_s has passed. armed_threats_tick asks only while the caster is
+-- in sight, so a caster first seen in the wait sets start_pos then.
 state.armed_waits_for_start = function(key, entry, d)
-    if not entry.start_mod or entry.started then return false end
+    if not entry.start_move or entry.started then return false end
     local waited = now() - entry.armed_at
-    if NPC.HasModifier(entry.caster, entry.start_mod) then
+    local pos = Entity.GetAbsOrigin(entry.caster)
+    entry.start_pos = entry.start_pos or pos
+    local moved = (pos - entry.start_pos):Length2D()
+    if moved > entry.start_move then
         entry.started = true
         tlog(2, "armed_threat_started", { key = key, dist = string.format("%.0f", d),
-            after = string.format("%.2f", waited) })
+            after = string.format("%.2f", waited), moved = string.format("%.0f", moved) })
         return false
     end
     if waited >= entry.start_wait_s then
@@ -10963,12 +10977,14 @@ function callbacks.OnModifierCreate(npc, modifier)
         tlog(2, "bara_charge_seen", { caster = uname(npc) })
     end
 
-    -- Tusk's Snowball rolling. The modifier is on Tusk, whoever the ball is
-    -- at, so since v6.15.298 it arms nothing by itself: the mark on Sniper
-    -- does (state.arm_tusk_snowball). The line shows in a log that a ball
-    -- rolled and whether Sniper carried its mark then; with mark=n and no
-    -- tusk_snowball_armed, the ball was at someone else. A mark that named
-    -- no caster is armed here, for the hero rolling.
+    -- Tusk's Snowball. The roll lands on Tusk as he casts it, whoever the
+    -- ball is at, so since v6.15.298 it arms nothing by itself: the mark on
+    -- Sniper does (state.arm_tusk_snowball). The line shows in a log that
+    -- Tusk cast a Snowball and whether Sniper carried its mark then (the
+    -- two land in the same tick; the run did not show which comes first);
+    -- with mark=n and no tusk_snowball_armed, the ball was at someone else.
+    -- A mark that named no caster is armed here, for the hero carrying the
+    -- roll.
     if mod_name == state.SNOWBALL and Target.IsEnemyHero(npc, state.self_npc) then
         local marked = NPC.HasModifier(state.self_npc, state.SNOWBALL_MARK)
         tlog(2, "tusk_snowball_seen", { caster = uname(npc), mark = marked and "y" or "n" })
@@ -12243,6 +12259,6 @@ for cb_name, cb_fn in pairs(callbacks) do
     end
 end
 
-LOG:info("Sniper brain v6.15.301 loaded — THE LOAD BANNER CARRIES ONLY THE NEWEST BUILD. v6.15.301: The load banner now holds only the newest build's title and text, as the owner chose. Up to v6.15.300 it quoted about 150 builds back to v6.15.5, one line of about 386 KB written to the debug log at every load, which also let a plain-text search of the log match event names quoted inside it. The history lives in the changelog and the commit messages. The brain's behavior does not change.")
+LOG:info("Sniper brain v6.15.302 loaded — THE SNOWBALL SAVE WAITS FOR THE BALL TO SET OFF. v6.15.302: The Snowball's save is now timed from the launch, read from Tusk leaving the spot he gathers on. In the owner's test run Tusk carried the roll from his cast through a 2.9 s gather, so v6.15.298 timed the ball from the cast: a Tusk who cast from within 600 would have drawn the save at once, up to 3 s before the ball came. From the fog, his spot is where he is first seen, and a launch not seen by 3.5 s is timed anyway. Log: armed_threat_started key=tusk_snowball with after and moved; tusk_snowball_armed no longer carries rolling=.")
 
 return callbacks
