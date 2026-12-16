@@ -263,10 +263,20 @@ Drow Ranger or Viper attacks him at full health, Eul's or Pike ready.
     q07_charge = {
         setup = [[
 Spirit Breaker charges an ally past Sniper, then charges Sniper out of the fog.
+Up to v6.15.295 the Charge at the ally arms a save too (bara_charge_armed),
+and the marks on Sniper print threat_unrecognized. From v6.15.296 the Charge
+at the ally shows bara_charge_seen and no bara_charge_armed; the Charge at
+him shows bara_charge_armed (fog=y while Spirit Breaker is in the fog) and
+threat_on_self with the Charge as canon=, then a save once he is seen. A
+threat_unrecognized for a mark from 296 on is a mark name the brain lacks.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_mod_hero", kv = { "charge_of_darkness" }, show = 4 },
+            { kind = "count", event = "bara_charge_seen", show = 2 },
             { kind = "count", event = "bara_charge_armed", show = 2 },
+            { kind = "count", event = "threat_on_self", kv = { "canon=modifier_spirit_breaker_charge_of_darkness" },
+              show = 3 },
+            { kind = "count", event = "armed_threat_wait_visible", show = 2 },
             { kind = "count", event = "armed_threat_fire", show = 2 },
             { kind = "count", event = "threat_unrecognized", show = 4 },
         },
