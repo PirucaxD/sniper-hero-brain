@@ -345,7 +345,7 @@ local cb = dofile(root .. "probes/SniperProbe.lua")
 check("load: returns a callbacks table", type(cb) == "table")
 for _, k in ipairs({ "OnUpdate", "OnUpdateEx", "OnPrepareUnitOrders", "OnAddUnitOrder", "OnUnitOrderAdded",
                      "OnKeyEvent", "OnModifierCreate", "OnModifierDestroy", "OnUnitAnimation",
-                     "OnUnitAddGesture", "OnProjectile", "OnTargetProjectileDestroy",
+                     "OnUnitAddGesture", "OnProjectile", "OnProjectileLoc", "OnTargetProjectileDestroy",
                      "OnLinearProjectileCreate", "OnEntityCreate", "OnParticleCreate", "OnParticleUpdate",
                      "OnEntityHurt", "OnNpcDying", "OnSetDormant", "OnGameEnd" }) do
     check("load: callback " .. k, type(cb[k]) == "function")
@@ -542,6 +542,60 @@ check("charge: its start past 3,000 has no watched line",
     #find(l, "probe_mod_hero", "ev=create", "unit=spirit_breaker") == 0)
 expect(l, "charge: its end inside 3,000 has one, with level and speed", "probe_mod_hero", "ev=destroy",
     "unit=spirit_breaker", "lvl=3", "ms=690")
+
+-- Tusk's Snowball (v7 playbook): his marks, his windup, the roll and its end
+
+since_mark()
+local SNOWBALL = new_ability("tusk_snowball", { level = 3 })
+local tusk = new_unit({ name = "npc_dota_hero_tusk", hero = true, team = 3, pos = V(0, 1250), ms = 625 })
+cb.OnUnitAnimation({ unit = tusk, activity = 1504, sequenceName = "snowball_windup", castpoint = 0.1,
+                     playbackRate = 1 })
+cb.OnModifierCreate(me, new_mod("modifier_tusk_snowball_visible", { caster = tusk, debuff = true }))
+tick(15)                                       -- half a second of windup
+local roll = new_mod("modifier_tusk_snowball_movement", { caster = tusk, ability = SNOWBALL })
+cb.OnModifierCreate(tusk, roll)
+cb.OnProjectile({ source = tusk, target = me, ability = SNOWBALL, moveSpeed = 625, isAttack = false,
+                  handle = 90, maxImpactTime = 0 })
+for _ = 1, 60 do
+    tusk.pos = V(0, tusk.pos.y - 625 / 30)     -- 625 a second
+    tick(1)
+end
+cb.OnTargetProjectileDestroy({ handle = 90 })
+cb.OnModifierCreate(me, new_mod("modifier_tusk_snowball_target", { caster = tusk, debuff = true }))
+cb.OnModifierDestroy(tusk, roll)
+-- One at an ally, and an end event whose start the probe never saw.
+cb.OnProjectile({ source = tusk, target = ally, ability = SNOWBALL, moveSpeed = 625, isAttack = false,
+                  handle = 91 })
+cb.OnModifierCreate(ally, new_mod("modifier_tusk_snowball_target", { caster = tusk, debuff = true }))
+tick(3)
+cb.OnTargetProjectileDestroy({ handle = 91 })
+cb.OnTargetProjectileDestroy({ handle = 4242 })
+-- Projectiles to a spot come through their own callback: his, then Tusk's.
+cb.OnProjectileLoc({ source = me, sourceLoc = V(0, 0), targetLoc = V(300, 400), moveSpeed = 1200,
+                     isAttack = false, name = "spot_test" })
+cb.OnProjectileLoc({ source = tusk, sourceLoc = V(0, 0), targetLoc = V(0, 300), moveSpeed = 900,
+                     isAttack = false })
+tusk.pos = V(9000, 9000)
+l = since_mark()
+expect(l, "snowball: the cast animation", "probe_anim", "unit=tusk", "d=1250")
+expect(l, "snowball: a mark on him, with its caster", "probe_mod_me", "ev=create",
+    "mod=modifier_tusk_snowball_visible", "caster=tusk")
+expect(l, "snowball: Tusk's own modifier, with its level", "probe_mod_hero", "ev=create", "unit=tusk",
+    "mod=modifier_tusk_snowball_movement", "lvl=3", "d_me=1250")
+expect(l, "snowball: the roll is followed", "probe_mover", "ev=start", "unit=tusk", "lvl=3")
+expect(l, "snowball: the roll's speed", "probe_mover", "ev=move", "unit=tusk", "spd=625")
+expect(l, "snowball: the roll's average", "probe_mover", "ev=end", "unit=tusk", "path=1250", "avg=625")
+expect(l, "snowball: launch", "probe_proj", "src=tusk", "tgt=sniper", "ab=tusk_snowball", "spd=625",
+    "d_src=1250", "d_tgt=1250", "at_me=y")
+expect(l, "snowball: its end, with the flight", "probe_proj_end", "src=tusk", "ab=tusk_snowball",
+    "flight=2.000", "d0=1250", "avg=625", "at_me=y")
+expect(l, "snowball: the mark at the end", "probe_mod_me", "ev=create", "mod=modifier_tusk_snowball_target")
+expect(l, "snowball: a mark on an ally", "probe_mod_hero", "ev=create", "unit=crystal_maiden",
+    "mod=modifier_tusk_snowball_target", "caster=tusk")
+expect(l, "snowball: at an ally", "probe_proj_end", "tgt=crystal_maiden", "d0=600", "at_me=n")
+check("snowball: an end it never saw start has no line", #find(l, "probe_proj_end") == 2)
+expect(l, "spot: his own", "probe_proj_me", "kind=loc", "name=spot_test", "spd=1200", "d=500")
+expect(l, "spot: an enemy's", "probe_proj", "kind=loc", "src=tusk", "spd=900", "d=300", "spot_me=300")
 
 -- Take Aim (Q-17) and Assassinate at range (Q-19)
 

@@ -545,12 +545,13 @@ switched off: a look, no log line.
 
     grenade_speed = {
         setup = [[
-Aghanim's Shard gives the grenade. Cast it at a spot in range, a few times.
-Whether it flies to the spot or as a line, its line gives spd=, and d= how
-far it went.
+Aghanim's Shard gives the grenade. Cast it at a spot in range, a few times,
+and nothing else that flies. Whether it flies to the spot (kind=loc), at a
+unit or as a line, its line gives spd=, and d= how far it went.
 ]],
         asserts = {
             { kind = "has_any", events = { { event = "probe_proj_me", kv = { "grenade" } },
+                                           { event = "probe_proj_me", kv = { "kind=loc" } },
                                            { event = "probe_linear_me" } }, show = 3 },
             { kind = "count", event = "probe_cast", kv = { "sniper_concussive_grenade" }, show = 2 },
         },
@@ -567,6 +568,30 @@ dormant=y (in the fog) and the first line after it are not speeds.
         asserts = {
             { kind = "has_event", event = "probe_mover", kv = { "ev=end" }, show = 4 },
             { kind = "count", event = "probe_mover", kv = { "ev=move" }, show = 6 },
+        },
+    },
+
+    tusk_snowball = {
+        setup = [[
+Enemy Tusk. One Snowball at Sniper from about 1,100, one from inside 600, and
+one at an ally standing next to him; let one windup run its full 3 s and
+launch one early. Again at another Snowball level for the speed by level, if
+the setup allows (lvl= on the lines). Read the t= of each mark on the target
+(probe_mod_me on him, probe_mod_hero on the ally) against the cast
+(probe_anim unit=tusk), the launch (probe_proj) and the hit (probe_proj_end);
+when Tusk gets modifier_tusk_snowball_movement (probe_mod_hero unit=tusk);
+and the roll's speed: spd= at the launch, spd= every half second on
+probe_mover, avg= on probe_proj_end. From v6.15.298 the Snowball at the ally
+spends nothing of his: no layer2_save.
+]],
+        asserts = {
+            { kind = "has_any", events = { { event = "probe_mod_me", kv = { "snowball" } },
+                                           { event = "probe_mod_hero", kv = { "snowball" } } }, show = 8 },
+            { kind = "has_event", event = "probe_proj", kv = { "ab=tusk_snowball" }, show = 4 },
+            { kind = "count", event = "probe_proj_end", kv = { "ab=tusk_snowball" }, show = 4 },
+            { kind = "count", event = "probe_anim", kv = { "unit=tusk" }, show = 4 },
+            { kind = "count", event = "probe_mover", kv = { "unit=tusk" }, show = 8 },
+            { kind = "count", event = "layer2_save", show = 3 },
         },
     },
 

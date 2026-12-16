@@ -25,8 +25,10 @@
 --   threats    Q-04 Q-06 Q-07 Q-08 Q-09 Q-14 Q-20 Q-23 Q-24
 --                     modifiers on him, debuffs on allies near him, enemy
 --                     cast animations and gestures, enemy immunity states,
---                     big health drops on him, and how fast an enemy moves
---                     under a charge of his own (Charge of Darkness)
+--                     big health drops on him, how fast an enemy moves
+--                     under a charge of his own (Charge of Darkness, the
+--                     Snowball's roll), and how long an enemy spell that
+--                     flies takes to land
 --   turn       Q-15   time from a move order to facing the spot
 --   abilities  Q-13 Q-17 Q-19   each Assassinate aim from start to end; Take
 --                     Aim's stop ability and his speed with it on; the speed
@@ -70,11 +72,12 @@ local WATCH = {
     "black_king_bar", "phase_shift", "charge_of_darkness", "duel", "global_silence",
     "swift_slash", "omni_slash", "blade_fury", "meat_hook", "laguna", "finger_of_death",
     "shallow_grave", "false_promise", "aeon_disk", "lotus", "hex", "sheep", "voodoo",
+    "snowball",
 }
 local IMMUNE_WORDS = { "immune", "black_king_bar", "repel", "aeon" }
 -- Watched names that carry the hero who cast them on himself. The probe
 -- follows his speed while it lasts (probe_mover).
-local MOVER_WORDS = { "charge_of_darkness" }
+local MOVER_WORDS = { "charge_of_darkness", "snowball_movement" }
 
 -- At most this many lines a second for the whole script; the rest are
 -- counted and reported as probe_dropped.
@@ -90,6 +93,7 @@ local P = {
     prep_recent = {},
     orders = { sec = -1 },
     anim_cap = {},
+    eproj = {},
     mod_born = {}, immune = {}, immune_next = 0,
     hp_last = nil, movers = {},
     turn = nil,
@@ -1215,14 +1219,61 @@ local function on_projectile(data)
     if not P.on.threats or data.isAttack or not is_enemy_hero(src) then return end
     local d = dist(me, src)
     if d == nil or d > 3000 then return end
-    plog("probe_proj", "src", uname(src), "tgt", uname(data.target), "name", tostring(data.name),
-        "ab", data.ability and ab_name(data.ability) or "-", "spd", f0(data.moveSpeed), "d_src", f0(d),
-        "at_me", yn(data.target ~= nil and same(data.target, me)))
+    local tgt = data.target
+    local ab = data.ability and ab_name(data.ability) or "-"
+    local d_tgt = dist(src, tgt)
+    plog("probe_proj", "src", uname(src), "tgt", uname(tgt), "name", tostring(data.name),
+        "ab", ab, "spd", f0(data.moveSpeed), "d_src", f0(d), "d_tgt", f0(d_tgt),
+        "at_me", yn(tgt ~= nil and same(tgt, me)))
+    -- Kept to its end, for how long it flew (Tusk's Snowball, for one). At
+    -- most 16 at a time; one whose end never came is dropped after 10 s.
+    if data.handle == nil or tgt == nil then return end
+    local t, n = now(), 0
+    for h, e in pairs(P.eproj) do
+        if t - e.t0 > 10 then P.eproj[h] = nil else n = n + 1 end
+    end
+    if n < 16 then
+        P.eproj[data.handle] = { t0 = t, src = uname(src), ab = ab, tgt = tgt, d0 = d_tgt }
+    end
+end
+
+-- A projectile that flies to a spot comes through its own callback, with
+-- sourceLoc and targetLoc and no end event. His own is most likely the
+-- grenade; an enemy's is logged like the others, with the spot.
+local function on_projectile_loc(data)
+    rate_event("proj_loc")
+    if type(data) ~= "table" or P.me == nil or data.isAttack then return end
+    local me, src = P.me, data.source
+    local from = data.sourceLoc or origin(src)
+    local ab = data.ability and ab_name(data.ability) or "-"
+    if src ~= nil and same(src, me) then
+        if P.on.abilities then
+            plog("probe_proj_me", "kind", "loc", "name", tostring(data.name), "ab", ab,
+                "spd", f0(data.moveSpeed), "tgt", "-", "d", f0(d2(from, data.targetLoc)))
+        end
+        return
+    end
+    if not P.on.threats or not is_enemy_hero(src) then return end
+    local d = dist(me, src)
+    if d == nil or d > 3000 then return end
+    plog("probe_proj", "kind", "loc", "src", uname(src), "name", tostring(data.name), "ab", ab,
+        "spd", f0(data.moveSpeed), "d_src", f0(d), "d", f0(d2(from, data.targetLoc)),
+        "spot_me", f0(d2(data.targetLoc, origin(me))))
 end
 
 local function on_projectile_end(data)
+    if type(data) ~= "table" or data.handle == nil then return end
+    local e = P.eproj[data.handle]
+    if e ~= nil then
+        P.eproj[data.handle] = nil
+        local fl = now() - e.t0
+        plog("probe_proj_end", "src", e.src, "tgt", uname(e.tgt), "ab", e.ab, "flight", f3(fl),
+            "d0", f0(e.d0), "avg", (type(e.d0) == "number" and fl > 0) and f0(e.d0 / fl) or nil,
+            "at_me", yn(same(e.tgt, P.me)))
+        return
+    end
     local s = P.shot
-    if s == nil or type(data) ~= "table" or data.handle == nil or data.handle ~= s.handle then return end
+    if s == nil or data.handle ~= s.handle then return end
     local t = now()
     s.impact_t = t
     local loc = data.location
@@ -1581,6 +1632,7 @@ callbacks.OnModifierDestroy = guard("mod_destroy", function(e, m) on_mod(e, m, f
 callbacks.OnUnitAnimation = guard("anim", function(d) on_anim("anim", d) end)
 callbacks.OnUnitAddGesture = guard("gesture", function(d) on_anim("gesture", d) end)
 callbacks.OnProjectile = guard("proj", on_projectile)
+callbacks.OnProjectileLoc = guard("proj_loc", on_projectile_loc)
 callbacks.OnTargetProjectileDestroy = guard("proj_end", on_projectile_end)
 callbacks.OnLinearProjectileCreate = guard("linear", on_linear)
 callbacks.OnEntityCreate = guard("ent_create", on_entity_create)

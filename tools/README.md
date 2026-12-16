@@ -137,8 +137,9 @@ fails loudly. The probe scenarios (`probe_boot`, `q01_rate` to
 `q24_ally_disable`, `shot_distances`, `shot_steps`, `shot_barriers`,
 `kill_refund`, `zone_ticks`, `zone_stack`, and the facts the v7 playbook
 asked for: `headshot_timing`, `mask_of_madness`, `grenade_speed`,
-`charge_speed`) pair with `probes/SniperProbe.lua`: each checks that the
-run produced the lines its question needs and prints them under the result.
+`charge_speed`, `tusk_snowball`) pair with `probes/SniperProbe.lua`: each
+checks that the run produced the lines its question needs and prints them
+under the result.
 A `count` line never fails. It is there for questions where
 either outcome is the answer, such as whether the brain sees a Hook at all.
 
