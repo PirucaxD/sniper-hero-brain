@@ -464,7 +464,9 @@ probe_cast line.
     q17_take_aim_stop = {
         setup = [[
 Cast Take Aim, then press its stop ability while it runs. The same lines give
-Take Aim's slow on him: ms= with why=on against why=off.
+Take Aim's slow on him: ms= with why=on against why=off. Probe version 1 said
+why=on when the skill was learned (its passive modifier) and never why=off;
+version 2 follows the active modifier only.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_take_aim", kv = { "why=on" }, show = 4 },
@@ -561,6 +563,8 @@ target about 3,000 away, so Take Aim (3 s) runs out while the bullet flies
 (2 s aim, 1.2 s flight). Three times or more. Headshot's slow at impact on
 every shot, with Take Aim already off, means the launch decides the Headshot;
 at its normal 40% chance, three in a row would happen about one time in 16.
+Needs probe version 2 (ver=2 on probe_boot): version 1 took Take Aim's
+passive modifier for the active one and marked every shot take_aim=y.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_shot", kv = { "ev=launch", "take_aim=y" }, min_count = 3,

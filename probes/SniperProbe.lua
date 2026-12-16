@@ -51,7 +51,7 @@
 -- environment table explicitly: UCZone's parser refuses the whole file.
 
 local LOG = Logger("SniperProbe")
-local VERSION = "1"
+local VERSION = "2"
 
 local HERO = "npc_dota_hero_sniper"
 local AB = {
@@ -62,6 +62,9 @@ local AB = {
     -- data ties it to the ability's `damage` value.
     R_TALENT = "special_bonus_unique_sniper_1",
 }
+-- Take Aim while it runs. The plain modifier_sniper_take_aim is its passive
+-- range bonus, on him from the moment the skill is learned (298 test run).
+local TA_ACTIVE = "modifier_sniper_take_aim_bonus"
 -- lib/order.lua tags every brain order "<hero>-<layer>-<intent>".
 local BRAIN_ID = "sniper-"
 
@@ -1041,7 +1044,7 @@ local function take_aim_tick(t)
     local ta = P.ta
     if ta.dirty then
         ta.dirty = false
-        local active = (count_mods(P.me, "take_aim") or 0) > 0
+        local active = (count_mods(P.me, TA_ACTIVE) or 0) > 0
         if active ~= ta.active then
             ta.active = active
             take_aim_report(active and "on" or "off")
@@ -1169,7 +1172,7 @@ local function shot_start(data, t)
         "hs_lvl", hs and call(Ability.GetLevel, hs) or nil,
         "hs_dmg", hs and f0(special(hs, "damage")) or nil,
         "hs_chance", hs and f0(special(hs, "proc_chance")) or nil,
-        "take_aim", yn((count_mods(me, "take_aim") or 0) > 0),
+        "take_aim", yn((count_mods(me, TA_ACTIVE) or 0) > 0),
         "items", item_list(me), "hp", f0(hp0), "hp_max", f0(call(Entity.GetMaxHealth, tgt)),
         "mres", f3(call(NPC.GetMagicalArmorValue, tgt)), "armor", f2(call(NPC.GetPhysicalArmorValue, tgt)),
         "mmul", f3(call(NPC.GetMagicalArmorDamageMultiplier, tgt)),

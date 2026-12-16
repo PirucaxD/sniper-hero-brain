@@ -378,7 +378,7 @@ tick(1)
 l = since_mark()
 expect(l, "boot: threat catalog counts from the synced lib", "probe_boot", "threat_rows=238",
     "threat_counter=264", "hr=on", "ow=?", "menu=y")
-expect(l, "boot: the brain's log verbosity", "probe_boot", "verbosity=0")
+expect(l, "boot: the brain's log verbosity", "probe_boot", "verbosity=0", "ver=2")
 expect(l, "boot: Take Aim stop at load", "probe_take_aim", "why=load", "stop=y", "hidden=y")
 
 -- Verbosity: a line for each change, read once a second, none while it holds.
@@ -612,8 +612,15 @@ expect(l, "spot: an enemy's", "probe_proj", "kind=loc", "src=tusk", "spd=900", "
 
 -- Take Aim (Q-17) and Assassinate at range (Q-19)
 
+-- The passive range bonus comes when the skill is learned and stays; only
+-- the _bonus modifier means Take Aim is running.
 since_mark()
-local ta = new_mod("modifier_sniper_take_aim")
+local ta_passive = new_mod("modifier_sniper_take_aim")
+me.mods[#me.mods + 1] = ta_passive
+cb.OnModifierCreate(me, ta_passive)
+tick(2)
+expect_none(since_mark(), "take aim: the passive alone is not Take Aim", "probe_take_aim")
+local ta = new_mod("modifier_sniper_take_aim_bonus")
 me.mods[#me.mods + 1] = ta
 E_STOP.hidden = false
 me.ms = 105
@@ -642,7 +649,7 @@ cb.OnProjectile({ source = me, target = enemy, ability = R, moveSpeed = 2500, is
 tick(8)
 l = since_mark()
 expect(l, "take aim: on, stop shown, slowed", "probe_take_aim", "why=on", "hidden=n", "ms=105",
-    "ta_mods=modifier_sniper_take_aim")
+    "ta_mods=modifier_sniper_take_aim,modifier_sniper_take_aim_bonus")
 expect(l, "take aim: off", "probe_take_aim", "why=off", "hidden=y", "ms=300")
 expect(l, "R: aim starts", "probe_r_cast", "ev=start", "n=1", "tgt=axe", "src=brain", "range=3000")
 expect(l, "R: aim ends past 3,000 and fires", "probe_r_cast", "ev=end", "n=1", "launched=y", "aim=2.00",
@@ -792,11 +799,17 @@ expect(l, "errors: the probe keeps running", "probe_rate")
 
 since_mark()
 for _ = 1, 150 do cb.OnLinearProjectileCreate({ source = enemy, name = "spam", velocity = V(1, 0) }) end
-tick(40)
+-- Past the next second, when the count is written.
+tick(70)
 l = since_mark()
 local kept = #find(l, "probe_linear")
 check("budget: at most 80 lines in a second", kept <= 80 and kept >= 70, kept)
-expect(l, "budget: the rest are counted", "probe_dropped", "lines=" .. (150 - kept))
+-- Other lines can share that second, so the count is at least the spam that
+-- was not kept.
+local dropped = expect(l, "budget: the rest are counted", "probe_dropped")
+local n_dropped = dropped and tonumber(dropped:match("lines=(%d+)"))
+check("budget: every line past the budget is counted", n_dropped ~= nil and n_dropped >= 150 - kept,
+    tostring(n_dropped) .. " counted, " .. kept .. " kept")
 
 -- Switches
 
