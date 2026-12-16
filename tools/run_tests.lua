@@ -10121,8 +10121,6 @@ describe("Sniper/Sniper.lua - globals lint", function()
     -- list only shrinks: once a fix removes a name, the last test below asks
     -- for its entry to go as well.
     local KNOWN = {
-        SAVE_FIRE = "read above its local line, so always nil: the channel-break grenade "
-            .. "falls back to the raw cast",
         effective_attack_range  = "global on purpose, to spare a main-chunk local",
         effective_cast_range    = "global on purpose, to spare a main-chunk local",
         effective_spell_amp_pct = "global on purpose, to spare a main-chunk local",
