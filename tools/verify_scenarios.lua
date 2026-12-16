@@ -202,10 +202,13 @@ branch, and the brain's Log verbosity (Brain > Diagnostics) at 3. Pick Sniper
 and wait until the game clock runs. A probe_boot without verbosity=3 means
 the brain writes few or none of the lines most runs read: set the slider
 before going on. probe_verbosity lines show each change during the session.
+A probe_boot without ver=2 is an older copy of the probe: version 1 took
+Take Aim's passive modifier for Take Aim running.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_loaded", show = 1 },
             { kind = "has_event", event = "probe_boot", kv = { "threat_rows=238", "threat_counter=264" }, show = 1 },
+            { kind = "has_event", event = "probe_boot", kv = { "ver=2" } },
             { kind = "has_event", event = "probe_boot", kv = { "verbosity=3" } },
             { kind = "count", event = "probe_verbosity", show = 6 },
             { kind = "no_event", event = "probe_error" },
