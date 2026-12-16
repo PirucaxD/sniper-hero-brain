@@ -9,27 +9,34 @@
 -- teamfight tick writes one line with the gates of the R decision:
 --
 --   starter   | decision=fire|idle | archetype=r|dr|chip | ready_r | r_kill
---             | r_safe | r_need | r_range | r_leak | r_block | force
---             | eff_hp | r_dmg
+--             | r_safe | r_need | r_range | r_leak | r_block | r_danger
+--             | force | eff_hp | r_dmg
 --   teamfight | decision=... | archetype=tf_r|dr|tf_q|tf_e|tf_focus
---             | ready_r | r_alone | r_range | r_block
+--             | ready_r | r_alone | r_range | r_block | r_danger
 --
 -- The starter picks R when
 --
 --   (force or (r_kill and r_safe and r_need)) and ready_r
---     and (r_range or force) and not r_leak and r_block == "-"
+--     and (r_range or force) and not r_leak
+--     and r_block == "-" and r_danger == "-"
 --
 -- (Sniper.lua, starter_tick), and the `dr` combo carries R too. From
--- v6.15.289 one more gate closes the list: r_block names what on the target
--- stops an R (Linken's, Lotus, magic immunity, the back-off after an abort,
--- ...) or is "-", and a dr line with a block fires its other steps without
--- R. Builds before 289 do not log r_block, and the report then skips that
--- gate. For each evaluation where R was not picked, the report names the
--- first gate that failed in that order and also counts the evaluations
--- where one gate alone stood in the way. For r_kill=n with every other gate open, it gives
--- how far the kill was: eff_hp + buffer - r_dmg, where the buffer is the
--- brain's 100 HP overkill margin (state.OVERKILL_BUFFER_HP). A miss smaller
--- than the buffer is an R the buffer alone held back.
+-- v6.15.289 r_block names what on the target stops an R (Linken's, Lotus,
+-- magic immunity, the back-off after an abort, ...) or is "-", and a dr
+-- line with a block fires its other steps without R. From v6.15.291
+-- r_danger closes the list: the aim safety test, "-" or the read that
+-- failed (interrupt:<hero>:<spell or item>, reach:<hero>, hit, armed:<threat>).
+-- The dr combo asks that test again when its R step fires, measured after
+-- the push, and an r_aim_hold line with combo=dr then means the dr went on
+-- without R. Every r_aim_hold line is counted by combo and read. A build
+-- that does not log a gate leaves it open.
+--
+-- For each evaluation where R was not picked, the report names the first
+-- gate that failed in that order and also counts the evaluations where one
+-- gate alone stood in the way. For r_kill=n with every other gate open, it
+-- gives how far the kill was: eff_hp + buffer - r_dmg, where the buffer is
+-- the brain's 100 HP overkill margin (state.OVERKILL_BUFFER_HP). A miss
+-- smaller than the buffer is an R the buffer alone held back.
 --
 -- An evaluation repeats every tick while the key is down, so raw counts
 -- weigh long holds heavily. The report also counts holds: a hold starts at
@@ -66,15 +73,21 @@ local STARTER_GATES = {
     -- Logged after the force key has had its say: force skips the soft
     -- reasons and the back-off, never a dead or invulnerable target.
     { key = "r_block", open = "-", label = "target blocks R" },
+    -- From v6.15.291. Asked only when R is ready and nothing blocks it, and
+    -- "-" when the force key sent the R.
+    { key = "r_danger", open = "-", label = "aim not safe" },
 }
 
 -- The teamfight lines log the kill math as r_alone, without the safety and
 -- leak tests tf_r also runs, so an evaluation can show every gate open.
+-- r_danger is the aim safety test for the line's own target; tf_r asks it
+-- of each candidate (r_aim_hold combo=teamfight_tf_r).
 local TF_GATES = {
     { key = "ready_r", bad = "n", label = "R not ready" },
     { key = "r_alone", bad = "n", label = "R alone does not kill (with the buffer)" },
     { key = "r_range", bad = "n", label = "target inside the minimum range" },
     { key = "r_block", open = "-", label = "target blocks R" },
+    { key = "r_danger", open = "-", label = "aim not safe" },
 }
 
 -- A gate with `open` is closed by any other value and names it; a key the
@@ -115,7 +128,11 @@ local function new_report(buffer)
         heavy = {},
         aborts = {},
         fog = {},
+        aim_holds = {},
         holds = {},
+        -- The last dr counted as R, until an r_aim_hold combo=dr says its R
+        -- step was held.
+        last_dr = nil,
     }
 end
 
@@ -134,6 +151,14 @@ local function current_hold(R)
     return R.holds[#R.holds]
 end
 
+-- A hold counts the evaluations that picked R, so a dr whose R step was
+-- held later can be taken back.
+local function hold_r(hold, n)
+    if not hold then return end
+    hold.r_n = hold.r_n + n
+    hold.r = hold.r_n > 0
+end
+
 local function add_line(R, line)
     R.lines = R.lines + 1
     local event, kv = parse_line(line)
@@ -141,7 +166,7 @@ local function add_line(R, line)
     R.sniper = R.sniper + 1
     if event == "combo_classify" then
         bump(R.classify, kv.mode == "teamfight" and "teamfight" or "starter")
-        R.holds[#R.holds + 1] = { mode = kv.mode or "?", r = false, evals = 0, first = {} }
+        R.holds[#R.holds + 1] = { mode = kv.mode or "?", r = false, r_n = 0, evals = 0, first = {} }
         return
     end
     if event == "heavy_starter" then
@@ -154,7 +179,25 @@ local function add_line(R, line)
         return
     end
     if event == "fog_snipe" then
+        -- From v6.15.291 block= can also be an aim safety read.
         if kv.fired == "n" then bump(R.fog, kv.block or "?") end
+        return
+    end
+    if event == "r_aim_hold" then
+        local why = kv.why or "?"
+        bump(R.aim_holds, (kv.combo or "?") .. ": " .. why)
+        local d = R.last_dr
+        if kv.combo == "dr" and d then
+            R.last_dr = nil
+            local label = "dr fired without R, aim not safe: " .. why
+            d.S.r = d.S.r - 1
+            bump(d.S.first, label)
+            bump(d.S.only, label)
+            if d.hold then
+                hold_r(d.hold, -1)
+                bump(d.hold.first, label)
+            end
+        end
         return
     end
     if event ~= "starter" and event ~= "teamfight" then return end
@@ -185,7 +228,8 @@ local function add_line(R, line)
         or (event == "teamfight" and (arch == "tf_r" or arch == "dr"))
     if fired then
         S.r = S.r + 1
-        if hold then hold.r = true end
+        hold_r(hold, 1)
+        if arch == "dr" then R.last_dr = { S = S, hold = hold } end
         return
     end
     -- A teamfight dr line has no gate fields; the others carry them.
@@ -256,9 +300,9 @@ local function print_report(R)
     local tf_not = tf.evals - tf.r
     print_counts(string.format("  R not picked (%d): first closed gate", tf_not), tf.first, tf_not)
     if tf.none_failed > 0 then
-        print(string.format("    %6d  every logged gate open, yet no tf_r (another candidate, or the",
+        print(string.format("    %6d  every logged gate open, yet no tf_r (another candidate, or a",
             tf.none_failed))
-        print("            safety or leak test, which these lines do not log)")
+        print("            test these lines do not log, such as the leak test)")
     end
     print("")
     local with_r, without, reasons = 0, 0, {}
@@ -280,6 +324,7 @@ local function print_report(R)
     print_counts("HEAVY STARTER (tap):", R.heavy, nil)
     print_counts("R ABORTS (r_abort):", R.aborts, nil)
     print_counts("FOG SNIPE held R (fog_snipe fired=n), by block:", R.fog, nil)
+    print_counts("AIM SAFETY held R (r_aim_hold, from v6.15.291), by combo and read:", R.aim_holds, nil)
 end
 
 -- Self-test
@@ -322,13 +367,30 @@ local SAMPLE = {
         .. " | r_alone=y | r_range=y | r_block=lotus",
     "[INFO] [Sniper] r_abort | reason=magic_immune | forced=y | target=sven",
     "[INFO] [Sniper] fog_snipe | target=sven | fired=n | block=linkens",
+    -- v6.15.291 lines: the aim safety gate, a dr whose R step the test held
+    -- (logged twice, taken back once), holds of other combos, and a fog
+    -- snipe held by the same test.
+    "[INFO] [Sniper] combo_classify | enemies=2 | mode=starter",
+    "[DEBUG] [Sniper] starter | decision=idle | target=sven | ready_r=y | r_kill=y | r_safe=y"
+        .. " | r_need=y | r_range=y | r_leak=n | r_block=- | r_danger=reach:axe | eff_hp=300 | r_dmg=520",
+    "[INFO] [Sniper] starter | decision=fire | archetype=dr | target=axe | ready_r=y | r_kill=n"
+        .. " | r_safe=y | r_need=y | r_range=y | r_leak=n | r_block=- | r_danger=- | force=n",
+    "[DEBUG] [Sniper] r_aim_hold | combo=dr | target=axe | why=interrupt:lion:lion_impale | gap=420"
+        .. " | push=0.15",
+    "[DEBUG] [Sniper] r_aim_hold | combo=dr | target=axe | why=interrupt:lion:lion_impale | gap=380"
+        .. " | push=0.10",
+    "[DEBUG] [Sniper] r_aim_hold | combo=channel_punish_15 | target=lion | why=hit",
+    "[DEBUG] [Sniper] r_aim_hold | combo=teamfight_tf_r | target=cm | why=armed:bara_charge",
+    "[INFO] [Sniper] teamfight | decision=fire | archetype=tf_focus | target=cm | ready_r=y"
+        .. " | r_alone=y | r_range=y | r_block=- | r_danger=armed:bara_charge",
+    "[INFO] [Sniper] fog_snipe | target=sven | fired=n | block=reach:axe",
 }
 
 local function self_test()
     local R = new_report(100)
     for _, l in ipairs(SAMPLE) do add_line(R, l) end
     local checks = {
-        { "starter evaluations", R.starter.evals, 9 },
+        { "starter evaluations", R.starter.evals, 11 },
         { "starter without a target", R.starter.no_target, 1 },
         { "starter R picked", R.starter.r, 2 },
         { "first gate: not a kill", R.starter.first["R alone does not kill (with the buffer)"], 2 },
@@ -338,14 +400,14 @@ local function self_test()
           R.starter.first["target will leave cast range during the aim"], 1 },
         { "kill alone: inside the buffer", R.starter.shortfall["51 to 100"], 1 },
         { "kill alone: far", R.starter.shortfall["201 to 400"], 1 },
-        { "teamfight evaluations", R.tf.evals, 3 },
+        { "teamfight evaluations", R.tf.evals, 4 },
         { "teamfight R picked", R.tf.r, 1 },
         { "teamfight first gate", R.tf.first["R alone does not kill (with the buffer)"], 1 },
         { "teamfight blocked target", R.tf.first["target blocks R: lotus"], 1 },
         { "r_block closes the last starter gate", R.starter.first["target blocks R: linkens"], 1 },
         { "r_block alone", R.starter.only["target blocks R: linkens"], 1 },
         { "a blocked dr is not R", R.starter.first["dr fired without R, target blocks R: backoff"], 1 },
-        { "holds", #R.holds, 4 },
+        { "holds", #R.holds, 5 },
         { "hold 1 saw R", R.holds[1].r, true },
         { "hold 2 did not", R.holds[2].r, false },
         { "hold 4 saw R through the open dr", R.holds[4].r, true },
@@ -353,7 +415,17 @@ local function self_test()
         { "aborts", R.aborts.linkens, 1 },
         { "forced abort", R.aborts["magic_immune (forced)"], 1 },
         { "fog snipe held", R.fog.linkens, 1 },
-        { "other heroes ignored", R.sniper, 21 },
+        { "r_danger closes the last starter gate", R.starter.first["aim not safe: reach:axe"], 1 },
+        { "r_danger alone", R.starter.only["aim not safe: reach:axe"], 1 },
+        { "a dr whose R step was held is not R",
+          R.starter.first["dr fired without R, aim not safe: interrupt:lion:lion_impale"], 1 },
+        { "hold 5 saw no R", R.holds[5].r, false },
+        { "aim holds by combo", R.aim_holds["dr: interrupt:lion:lion_impale"], 2 },
+        { "channel punish held", R.aim_holds["channel_punish_15: hit"], 1 },
+        { "tf_r candidate held", R.aim_holds["teamfight_tf_r: armed:bara_charge"], 1 },
+        { "teamfight aim gate", R.tf.first["aim not safe: armed:bara_charge"], 1 },
+        { "fog snipe held by the aim test", R.fog["reach:axe"], 1 },
+        { "other heroes ignored", R.sniper, 30 },
     }
     local fails = 0
     for _, c in ipairs(checks) do

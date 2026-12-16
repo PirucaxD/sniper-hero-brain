@@ -330,13 +330,17 @@ added orders nobody prepared.
 
     q12_cast_guard = {
         setup = [[
-Brain verbosity 2 or more. Let channel punish cast R with no key held and
-right-click away during the aim. Then tap the combo key for an R and
-right-click during its cast. From v6.15.285 the first click goes through and
-only the tapped R refuses it; up to v6.15.284 both are refused.
+Brain verbosity 2 or more. From v6.15.291, turn off Brain > Core > Safe aim
+only for this run and back on after it, or the aim safety test may hold the
+channel punish R (r_aim_hold combo=channel_punish_15). Let channel punish cast
+R with no key held and right-click away during the aim. Then tap the combo
+key for an R and right-click during its cast. From v6.15.285 the first click
+goes through and only the tapped R refuses it; up to v6.15.284 both are
+refused.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_r_cast", kv = { "ev=start" }, show = 2 },
+            { kind = "count", event = "r_aim_hold", kv = { "combo=channel_punish_15" }, show = 2 },
             { kind = "count", event = "cast_protect_veto", show = 3 },
             { kind = "count", event = "order_inspect", kv = { "action=veto" }, show = 3 },
             { kind = "count", event = "order_inspect", kv = { "action=pass" }, show = 3 },
