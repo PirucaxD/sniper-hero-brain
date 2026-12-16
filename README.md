@@ -373,16 +373,20 @@ play a bot match, read the log.
 
 ### The version banner
 
-The first line of `Sniper.lua` is a `LOG:info(...)` call holding one
-enormous double-quoted string: the version number followed by an embedded
-changelog. It prints on load. Because the banner embeds the changelog, a
-`grep` of the debug log for the version pattern tells you exactly which
-build actually ran. That matters: a stale log is worthless as verification
-data, and confirming the banner is the first step of every log review.
+Just above `return callbacks` at the end of `Sniper.lua` sits a
+`LOG:info(...)` call with one double-quoted string: the version number, the
+build's title and what the build changed. It prints on load, so a `grep` of
+the debug log for `Sniper brain v` tells you exactly which build actually
+ran. That matters: a stale log is worthless as verification data, and
+confirming the banner is the first step of every log review.
 
-The banner is one single line, hundreds of kilobytes long. It is edited with
-a literal string-replace from a script, not with a text editor, because the
-line overflows ordinary editing tools.
+The banner carries the newest build only. Up to v6.15.300 it embedded the
+whole changelog, one line of nearly 400 KB that went into the log at every
+load and made a plain-text search of the log match event names quoted in
+it. Since v6.15.301 the history lives in the changelog and the commit
+messages; every older banner is still in git. The line is rewritten by a
+script, which refuses the characters that would break the string literal:
+a double quote, a backslash, a line break.
 
 ### The debug log
 
@@ -577,8 +581,8 @@ A few rules that are not obvious from the code:
   (the 200-locals limit, above).
 - Generated files are never hand-edited. Change the generator, re-run it.
 - One behavioral change per version, and each version bumps the banner.
-- The version banner is one giant single-line string and is edited with a
-  literal replace from a script, not a text editor.
+- The version banner holds the newest build's title and text only; the
+  history goes in the changelog.
 - Coordinates are formatted with `%.0f`, not `%d`; they are floats.
 - Comments explain *why*, and they are written for the next maintainer.
 
