@@ -234,8 +234,9 @@ An enemy Silencer casts Global Silence with nobody near Sniper, Eul's ready.
 
     q05_hexed = {
         setup = [[
-Get hexed with a save item ready. Expect a layer2_save during the hex, then
-cast_verify fired=n (the game refuses items while hexed).
+Get hexed with a save item ready and a threat on him. Up to v6.15.287 the
+brain books a layer2_save the game refuses (cast_verify fired=n). From
+v6.15.288 it skips the item instead: save_chain_skip reason=items_unusable.
 ]],
         asserts = {
             { kind = "has_any", events = { { event = "probe_mod_me", kv = { "ev=create", "sheep" } },
@@ -243,6 +244,7 @@ cast_verify fired=n (the game refuses items while hexed).
                                            { event = "probe_mod_me", kv = { "ev=create", "hex" } } }, show = 2 },
             { kind = "count", event = "layer2_save", show = 2 },
             { kind = "count", event = "cast_verify", kv = { "fired=n" }, show = 2 },
+            { kind = "count", event = "save_chain_skip", kv = { "reason=items_unusable" }, show = 2 },
             { kind = "count", event = "probe_cast", kv = { "hexed" }, show = 2 },
         },
     },
@@ -284,14 +286,21 @@ beyond hook range. Neither brain line may appear: then he does not see it.
         },
     },
 
-    q09_swift_slash = {
+    -- Swift Slash left the game in 7.42. The animation the brain mapped to
+    -- it is Blade Fury's, so Q-09 now asks whether a spin still reads as a
+    -- gap closer.
+    q09_blade_fury = {
         setup = [[
-An enemy Juggernaut casts Blade Fury, then Swift Slash, within 1,200 of him.
+An enemy Juggernaut spins (Blade Fury) within 1,200 of him. Up to v6.15.282
+the brain reads the spin as a gap closer: anim_gap_close_on_me, Take Aim
+(issued intent=take_aim_reactive) and a save. From v6.15.283, none of them.
 ]],
         asserts = {
-            { kind = "has_any", events = { { event = "probe_anim", kv = { "unit=juggernaut" } },
+            { kind = "has_any", events = { { event = "probe_mod_hero", kv = { "blade_fury" } },
+                                           { event = "probe_anim", kv = { "unit=juggernaut" } },
                                            { event = "probe_gesture", kv = { "unit=juggernaut" } } }, show = 4 },
             { kind = "count", event = "anim_gap_close_on_me", kv = { "juggernaut" }, show = 2 },
+            { kind = "count", event = "issued", kv = { "take_aim_reactive" }, show = 2 },
             { kind = "count", event = "layer2_save", show = 2 },
         },
     },
@@ -321,12 +330,16 @@ added orders nobody prepared.
 
     q12_cast_guard = {
         setup = [[
-Brain verbosity 2 or more. Let channel punish cast R with no key held, then
-right-click away and press Stop during the aim.
+Brain verbosity 2 or more. Let channel punish cast R with no key held and
+right-click away during the aim. Then tap the combo key for an R and
+right-click during its cast. From v6.15.285 the first click goes through and
+only the tapped R refuses it; up to v6.15.284 both are refused.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_r_cast", kv = { "ev=start" }, show = 2 },
             { kind = "count", event = "cast_protect_veto", show = 3 },
+            { kind = "count", event = "order_inspect", kv = { "action=veto" }, show = 3 },
+            { kind = "count", event = "order_inspect", kv = { "action=pass" }, show = 3 },
             { kind = "count", event = "probe_order_not_added", show = 3 },
         },
     },
