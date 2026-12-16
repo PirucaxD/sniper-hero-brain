@@ -52,15 +52,16 @@ end
 -- after the event name. The event is the first word after the two tags and
 -- must equal the name asked for, so `smoke_alert` never matches
 -- `smoke_alert_disable`. Matching anywhere in the line is not enough: the
--- brain's load banner is one line that quotes its whole changelog, event
--- names and all.
+-- brain's load banner is one line of changelog text that names events. Up
+-- to v6.15.300 it quoted the whole changelog; from v6.15.301 it holds the
+-- newest build's entry only, and old logs keep the long one.
 local function is_event(line, event)
     return line:match("^%[[^%]]*%] %[[^%]]*%] ([^%s|]+)") == event
 end
 
 -- The brain's load banner, `[INFO] [Sniper] Sniper brain v6.15.x loaded ...`.
--- Plain-text checks skip it: it quotes old changelog entries, Lua errors
--- included.
+-- Plain-text checks skip it: its changelog text can name events and quote
+-- Lua errors.
 local function is_banner(line)
     return line:find("^%[[^%]]*%] %[[^%]]*%] %S+ brain v%d") ~= nil
 end
@@ -404,7 +405,9 @@ channel punish R (r_aim_hold combo=channel_punish_15). Let channel punish cast
 R with no key held and right-click away during the aim. Then tap the combo
 key for an R and right-click during its cast. From v6.15.285 the first click
 goes through and only the tapped R refuses it; up to v6.15.284 both are
-refused.
+refused. From v6.15.300 a channel gets one answer: when the pre-channel save
+wakes in the same tick as the punish, channel_answer_skip names the route
+that stood down (route=, by=).
 ]],
         asserts = {
             { kind = "has_event", event = "probe_r_cast", kv = { "ev=start" }, show = 2 },
@@ -413,6 +416,7 @@ refused.
             { kind = "count", event = "order_inspect", kv = { "action=veto" }, show = 3 },
             { kind = "count", event = "order_inspect", kv = { "action=pass" }, show = 3 },
             { kind = "count", event = "probe_order_not_added", show = 3 },
+            { kind = "count", event = "channel_answer_skip", show = 3 },
         },
     },
 
@@ -534,13 +538,15 @@ the seconds the key was held (combo= in probe_rate is the held share).
     q23_puck = {
         setup = [[
 An enemy Puck uses Phase Shift facing Sniper within 1,200, then again facing
-away from him.
+away from him. From v6.15.300 each Phase Shift reaches one route: a
+channel_answer_skip line names the one that stood down.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_mod_hero", kv = { "phase_shift" }, show = 4 },
             { kind = "count", event = "probe_anim", kv = { "unit=puck" }, show = 4 },
             { kind = "count", event = "layer2_save", kv = { "puck" }, show = 2 },
             { kind = "count", event = "issued", kv = { "puck" }, show = 2 },
+            { kind = "count", event = "channel_answer_skip", show = 2 },
         },
     },
 
