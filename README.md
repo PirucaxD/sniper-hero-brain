@@ -209,6 +209,8 @@ reason, cooldown readiness, and active reservations.
 ```
 Sniper/
   Sniper.lua            the brain (one file, ~10k lines)
+  shot.lua              kernel: what one Assassinate does to one target
+  zone.lua              kernel: where a Shrapnel zone does the most
   LIQUIPEDIA_REF.md     Sniper ability reference (cast points, ranges, CDs)
 lib/                    shared Lua libraries (see "The library set")
 tools/                  KV-data generators + log/test tooling
@@ -222,6 +224,12 @@ API_REFERENCE.md        condensed API reference
 The brain is deployed by copying `Sniper/Sniper.lua` (and `lib/` when a
 library changed) into the framework's script directory. Source and runtime
 are kept in sync; the repository is the source.
+
+`shot.lua` and `zone.lua` are kernels for the rebuild: pure math with no
+engine calls. The released brain does not load them yet, so they are not
+part of an install. Their tests run offline, from the repository root:
+`lua5.4 tools/run_kernel_tests.lua`. Most of them hold a kernel against a
+brute-force version that tries every case.
 
 ## Architecture
 
