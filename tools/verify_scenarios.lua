@@ -223,12 +223,23 @@ with every other save spent. Look for a layer2_save or issued line for it.
 
     q04_global_silence = {
         setup = [[
-An enemy Silencer casts Global Silence with nobody near Sniper, Eul's ready.
+Manta Style and Eul's ready. An enemy Silencer casts Global Silence while no
+enemy hero is within 1,200 of Sniper (Silencer about 1,500 away, in sight).
+Then, still silenced, walk toward him until he is within 1,200. Up to
+v6.15.296 the cast draws layer2_save item=eul. From v6.15.297 it draws
+near_wait and save_skip_gate why=no_enemy_near, no layer2_save, and Eul's is
+never used; the walk draws near_answer, then layer2_save item=manta with
+intent=near_modifier_silencer_global_silence. A silence with under 1 s left
+ends the watch instead (near_wait_end why=short).
 ]],
         asserts = {
             { kind = "has_event", event = "probe_mod_me", kv = { "global_silence" }, show = 1 },
             { kind = "count", event = "threat_on_self", kv = { "mod=modifier_silencer_global_silence" }, show = 1 },
-            { kind = "count", event = "layer2_save", show = 2 },
+            { kind = "count", event = "near_wait", show = 2 },
+            { kind = "count", event = "save_skip_gate", kv = { "why=no_enemy_near" }, show = 2 },
+            { kind = "count", event = "near_answer", show = 2 },
+            { kind = "count", event = "near_wait_end", show = 2 },
+            { kind = "count", event = "layer2_save", show = 3 },
         },
     },
 
