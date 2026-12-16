@@ -77,11 +77,14 @@ This file is the cross-reference for brain code that depends on Sniper ability m
   vulnerable to ganks during the 3s active window.
 - The +140 attack range used in `atk_range_with_e` is approximate - actual passive bonus is 160 (L1) → 400 (L4). Code constant is too conservative late game.
 - Active attack range jumps to 785-1250 - this is the BURST range during Take Aim's 3s window.
-- **MODIFIER NAMES (v6.15.147, user-confirmed):** Take Aim has TWO modifiers.
+- **MODIFIER NAMES (v6.15.147, user-confirmed; the buff's name corrected in
+  v6.15.303):** Take Aim has TWO modifiers.
   `modifier_sniper_take_aim` is the **always-on PASSIVE** (the attack-range
-  bonus) - present every tick once E is leveled. `modifier_sniper_take_aim_active`
-  is the **3s ACTIVE buff**. An "is Take Aim active" check MUST test only
-  `_active` - testing the bare name is permanently true (it broke
+  bonus) - present every tick once E is leveled. The **3s ACTIVE buff** is
+  `modifier_sniper_take_aim_bonus` in 7.42a: the owner's run of v6.15.298
+  showed it at each Take Aim (duration 3.00), and
+  `modifier_sniper_take_aim_active` never. An "is Take Aim active" check MUST
+  test only the buff - testing the bare name is permanently true (it broke
   `self_take_aim_state` - the Team Fight E never fired).
 
 ---

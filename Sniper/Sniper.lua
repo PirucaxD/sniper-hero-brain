@@ -4387,7 +4387,14 @@ self_take_aim_state = function()
     -- fired. Check ONLY the active-buff modifier. If that name is wrong in a
     -- future patch this returns false (E may over-cast — harmless, E's own
     -- cooldown limits it) rather than stuck-true (E never casts at all).
-    local active = NPC.HasModifier(me, "modifier_sniper_take_aim_active")
+    -- v6.15.303: and it was wrong. The owner's run of v6.15.298 showed the
+    -- buff as modifier_sniper_take_aim_bonus, 3 s, at each of the brain's
+    -- four Take Aims, and modifier_sniper_take_aim_active never, so this
+    -- read false all game. The R finisher's pre-chip then counted Take Aim's
+    -- active range as Sniper's own for its 3 s (the flicker v6.15.180 was
+    -- written to stop), and the ta= and save_take_aim_active lines never
+    -- showed it.
+    local active = NPC.HasModifier(me, state.TAKE_AIM_BUFF)
     if not active then return false, 0 end
     return true, state.item_kv(ability(A.E), "slow", 65)
 end
@@ -4402,6 +4409,7 @@ end
 -- state.take_aim_ok (the teamfight steps state.take_aim_reach_any) before
 -- it fires.
 state.TAKE_AIM_ACTIVE_RANGE_BY_LEVEL = { 75, 150, 225, 300 }
+state.TAKE_AIM_BUFF = "modifier_sniper_take_aim_bonus"   -- the 3 s buff, 7.42a
 state.TAKE_AIM_LEAD_S     = 2.0   -- the hero must still be in reach this far ahead, most of Take Aim's 3 s
 state.TAKE_AIM_R_MARGIN_S = 0.25  -- slack for R's turn and dispatch when Take Aim must outlast R's flight
 
@@ -4411,17 +4419,24 @@ state.TAKE_AIM_R_MARGIN_S = 0.25  -- slack for R's turn and dispatch when Take A
 -- Whether it also holds the passive bonus is not settled (older code adds
 -- take_aim_range_bonus on top of it), so the range is never taken below
 -- base plus passive; when the API does hold it, the max changes nothing.
+-- v6.15.303: the side for the active being up never ran before (see
+-- self_take_aim_state), and as written it dropped the active bonus from
+-- that floor. Up, the floor is base plus passive plus active.
 state.take_aim_attack_range = function()
     local me = state.self_npc
-    local range = math.max(effective_attack_range(me),
-                           (me and NPC.GetAttackRange(me) or 550) + take_aim_range_bonus())
+    local floor_range = (me and NPC.GetAttackRange(me) or 550)
+                        + take_aim_range_bonus()
     local e = ability(A.E)
     local lvl = (e and Ability.GetLevel(e)) or 0
-    if lvl >= 1 and not self_take_aim_state() then
+    local active = 0
+    if lvl >= 1 then
         local fb = state.TAKE_AIM_ACTIVE_RANGE_BY_LEVEL[math.min(4, lvl)]
-        range = range + state.item_kv(e, "active_attack_range_bonus", fb)
+        active = state.item_kv(e, "active_attack_range_bonus", fb)
     end
-    return range
+    if self_take_aim_state() then
+        return math.max(effective_attack_range(me), floor_range + active)
+    end
+    return math.max(effective_attack_range(me), floor_range) + active
 end
 
 -- (in_reach, why, distance, range): is enemy hero `t` inside that range
@@ -5286,6 +5301,8 @@ state.starter_tick = function(force)
     -- pre_r_dmg flicker 0 ↔ ~1300. Subtract the active bonus (KV
     -- sniper_take_aim `active_attack_range_bonus`) while Take Aim is up, so
     -- the gate uses the always-on base+passive range and pre_r_dmg is stable.
+    -- v6.15.303: with the buff read under its 7.42a name this runs at last;
+    -- up to 302 it never did, so the autos Take Aim alone let reach counted.
     local stable_atk_range = ctx.atk_range or 0
     if self_take_aim_state() then
         stable_atk_range = stable_atk_range
@@ -12259,6 +12276,6 @@ for cb_name, cb_fn in pairs(callbacks) do
     end
 end
 
-LOG:info("Sniper brain v6.15.302 loaded — THE SNOWBALL SAVE WAITS FOR THE BALL TO SET OFF. v6.15.302: The Snowball's save is now timed from the launch, read from Tusk leaving the spot he gathers on. In the owner's test run Tusk carried the roll from his cast through a 2.9 s gather, so v6.15.298 timed the ball from the cast: a Tusk who cast from within 600 would have drawn the save at once, up to 3 s before the ball came. From the fog, his spot is where he is first seen, and a launch not seen by 3.5 s is timed anyway. Log: armed_threat_started key=tusk_snowball with after and moved; tusk_snowball_armed no longer carries rolling=.")
+LOG:info("Sniper brain v6.15.303 loaded — TAKE AIM'S BUFF IS READ UNDER ITS 7.42A NAME. v6.15.303: Take Aim's 3 s buff is modifier_sniper_take_aim_bonus in 7.42a, as the owner's test run showed; the brain looked for modifier_sniper_take_aim_active, which never appears, so Take Aim never read as up. Now the R finisher no longer counts autos that reach a hero only through the buff (the v6.15.180 rule, which never ran until now), so during the buff R goes on a hero beyond Sniper's own range once it alone kills him. Log: the teamfight lines carry ta=y and saves log save_take_aim_active while the buff is up.")
 
 return callbacks
