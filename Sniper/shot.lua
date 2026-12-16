@@ -27,7 +27,7 @@
 ---HOW THE SHOT IS BUILT
 ---  Two hits on the same target (7.42a data and patch notes, derived, not yet
 ---  measured in a game):
----    1. A magical hit: R's damage value, plus 150 with the level 25 talent,
+---    1. A magical hit: R's damage value, plus 150 with the level 15 talent,
 ---       times spell amplification.
 ---    2. An instant attack: Sniper's attack damage, raised by Keen Scope for
 ---       distance. It can crit and proc Headshot and on-hit items. Since 7.42
@@ -72,6 +72,15 @@
 ---  which way hurts more depends on his barriers, so an unknown one is tried
 ---  both ways. With no barrier and no block on him they cannot change the
 ---  total, and the module does not try them twice.
+---
+---  A block with a threshold breaks the first rule. An Infused Raindrop
+---  takes 120 off a magical hit of 75 or more and nothing off a smaller one,
+---  so a hit of 74 removes more than a hit of 76. When some hit can land on
+---  either side of a threshold (Revenant's Brooch, half the attack as magical
+---  damage, near 75), the module takes a careful path: it tries every reading
+---  and every outcome of the dice and cuts the roll where a hit reaches the
+---  threshold (see "blocks with a threshold" in the code). result.careful
+---  says when it did.
 ---
 ---  Two facts on the lobby list do not belong here. What a kill gives back
 ---  (a refresh, or 0/5/10 s off the cooldown) changes whether a doubtful shot
@@ -130,11 +139,19 @@
 ---                 (default 0). A margin measured from the brain's outcome
 ---                 log is meant to replace v6's 100 HP guess.
 ---    opts.full    also compute mean, chance and the hits of both ends.
----                 The bounds cost a handful of evaluations; full costs a few
----                 hundred, so a gate asks for bounds and the log asks for full.
+---                 The bounds cost a handful of evaluations (6 to 40 us in
+---                 Lua 5.4 on a desktop CPU); full costs a few hundred (20 to
+---                 140 us), so a gate asks for bounds and the log asks for
+---                 full. The careful path costs more: 0.15 ms for the bounds
+---                 and 0.4 ms for full with every fact measured, up to 3 ms
+---                 and 17 ms with none, since each unknown multiplies the
+---                 readings tried. A gate that meets it should not ask every
+---                 frame.
 ---  result
 ---    hp_impact, fly    his health when the shot lands, the bullet's flight
 ---    least, most       health removed, over every roll, proc and reading
+---    careful           true when some hit could land on either side of a
+---                      block's threshold, so the careful path was taken
 ---    gap               least - hp_impact (negative: the worst case falls short)
 ---    sure              gap >= margin
 ---    mean, chance      (full) over the rolls and procs, on the cautious
@@ -376,24 +393,6 @@ do
         return c
     end
 
-    -- One end of the range: the least (or most) over every reading.
-    local function bound(s, facts, side, want_hits)
-        local hits, pools, charges = {}, {}, {}
-        local best, best_hits
-        local list = readings(facts, side, s.target)
-        for i = 1, #list do
-            local f = list[i]
-            local v = removed(s, f, extreme(s, f, side), hits, pools, charges)
-            if best == nil or (side == "least" and v < best) or (side == "most" and v > best) then
-                best = v
-                if want_hits then best_hits = copy_hits(hits) end
-            end
-        end
-        return best, best_hits
-    end
-
-    ---------------------------------------------------- mean and chance ---
-
     -- The crit outcomes as { mult, p } pairs: with several crit sources each
     -- rolls on its own and the biggest multiplier that procs wins.
     local function crit_outcomes(s, f)
@@ -413,57 +412,20 @@ do
         return out
     end
 
-    local ROLL_POINTS = 8      -- midpoints for the mean over the roll
-    local BISECT = 24          -- halvings to find the roll that just kills
-
-    -- Mean and kill chance for one reading, summed over every proc outcome.
-    -- For one outcome, health removed grows with the roll, so the chance is
-    -- the share of the roll range above the roll that just kills.
-    local function odds(s, f, hp)
-        local hits, pools, charges = {}, {}, {}
-        local lo = s.base_min or 0
-        local hi = max(lo, s.base_max or lo)
+    -- Every outcome of the dice but the roll, for one reading: visit(o, p)
+    -- for each crit multiplier, Headshot or not, and each set of procs, with
+    -- its probability. Outcomes that cannot happen are skipped.
+    local function outcomes(s, f, visit)
         local o = { procs = {} }
         local crits = crit_outcomes(s, f)
         local hsp = (f.attack_headshots and s.headshot) and min(1, max(0, (s.headshot.chance or 0) / 100)) or 0
         local procs = s.procs or {}
         local pp = {}
         for i = 1, #procs do pp[i] = proc_p(s, procs[i]) end
-        local mean, chance = 0, 0
-
-        local function one(weight)
-            -- mean over the roll
-            local sum = 0
-            if hi > lo then
-                for k = 1, ROLL_POINTS do
-                    o.roll = lo + (hi - lo) * (k - 0.5) / ROLL_POINTS
-                    sum = sum + removed(s, f, o, hits, pools, charges)
-                end
-                sum = sum / ROLL_POINTS
-            else
-                o.roll = lo
-                sum = removed(s, f, o, hits, pools, charges)
-            end
-            mean = mean + weight * sum
-            -- chance over the roll
-            o.roll = hi
-            if removed(s, f, o, hits, pools, charges) < hp then return end
-            o.roll = lo
-            if removed(s, f, o, hits, pools, charges) >= hp then chance = chance + weight; return end
-            local a, b = lo, hi          -- removed(a) < hp <= removed(b)
-            for _ = 1, BISECT do
-                local m = (a + b) / 2
-                o.roll = m
-                if removed(s, f, o, hits, pools, charges) >= hp then b = m else a = m end
-            end
-            chance = chance + weight * (hi - b) / (hi - lo)
-        end
-
-        -- walk every combination of headshot and the procs, depth first
         local function walk(i, weight)
             if weight <= 0 then return end
             if i > #procs then
-                one(weight)
+                visit(o, weight)
                 return
             end
             o.procs[i] = true
@@ -482,6 +444,286 @@ do
                 walk(1, crits[c][2] * (1 - hsp))
             end
         end
+    end
+
+    ------------------------------------------------ blocks with a threshold ---
+    -- Everything above leans on one rule: more damage never removes less
+    -- health. A flat block with a threshold breaks it. An Infused Raindrop
+    -- takes 120 off a magical hit of 75 or more, so a hit of 74 passes whole
+    -- and a hit of 76 leaves 0. When a hit can land on either side of the
+    -- threshold (Revenant's Brooch, half the attack as magical damage, near
+    -- 75), the low roll is no longer the least, the high roll no longer the
+    -- most, and the same goes for a crit and for Headshot.
+    --
+    -- The way back is that every hit is a straight line in the roll. So each
+    -- hit meets each threshold at one roll at most, and between two of those
+    -- rolls nothing switches: the shot only grows with the roll again. The
+    -- careful path cuts the roll there and looks at both sides of every cut.
+    -- It also tries every reading of the unknown facts and every crit,
+    -- Headshot and proc outcome, since none of those is monotone any more.
+    -- That costs tens to hundreds of times the plain path, so it runs only
+    -- when some hit can actually land on both sides of a threshold.
+
+    local NUDGE = 1e-7   -- relative: a roll this far from a cut is on that side of it
+    local function nudge(x) return NUDGE * max(1, math.abs(x)) end
+
+    -- The blocks that have a threshold and can still fire, or nil.
+    local function threshold_blocks(tgt)
+        local out
+        local blocks = tgt.blocks
+        if blocks then
+            for i = 1, #blocks do
+                local b = blocks[i]
+                if (b.min or 0) > 0 and (b.amount or 0) > 0 and (b.charges or 0) > 0 then
+                    out = out or {}
+                    out[#out + 1] = b
+                end
+            end
+        end
+        return out
+    end
+
+    local function resist(tgt, kind)
+        if kind == "magical" then return tgt.magic_mult or 1 end
+        if kind == "physical" then return tgt.armor_mult or 1 end
+        return 1
+    end
+
+    -- Can some hit land on both sides of a threshold? A hit's raw damage only
+    -- grows with the roll, a crit, Headshot and the "more" reading of each
+    -- fact, so two builds bracket it: everything low, everything high, with
+    -- every proc that can happen in both so the hits line up.
+    local function straddles(s, facts, tb)
+        local f_lo = readings(facts, "least", s.target)[1]
+        local f_hi = readings(facts, "most", s.target)[1]
+        local o_lo, o_hi = extreme(s, f_lo, "least"), extreme(s, f_hi, "most")
+        local c_lo = crit_outcomes(s, f_lo)
+        o_lo.crit = c_lo[#c_lo][1]   -- sorted biggest first, so the last is the least
+        if s.procs then
+            for i = 1, #s.procs do
+                local on = proc_p(s, s.procs[i]) > 0
+                o_lo.procs[i], o_hi.procs[i] = on, on
+            end
+        end
+        local a, b = build(s, f_lo, o_lo, {}), build(s, f_hi, o_hi, {})
+        local tgt = s.target
+        for i = 1, #a do
+            local m = resist(tgt, a[i].kind)
+            for j = 1, #tb do
+                local blk = tb[j]
+                if blk.kind == a[i].kind and a[i].raw * m < blk.min and b[i].raw * m >= blk.min then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- Can this fact change anything in this shot? One that cannot is tried
+    -- one way only: a crit rule with no crit item, a talent not learned, a
+    -- barrier order with no typed barrier beside an all-damage one.
+    local function matters(k, s)
+        if k == "attack_crits" then return s.crits ~= nil and #s.crits > 0 end
+        if k == "attack_headshots" then return s.headshot ~= nil and (s.headshot.chance or 0) > 0 end
+        if k == "talent_in_value" then return (s.r_talent or 0) > 0 end
+        if k == "ks_steps" then return (s.ks_pct or 0) > 0 and (s.distance or 0) % 100 ~= 0 end
+        if k == "barrier_rule" then
+            local b = s.target.barriers
+            return b ~= nil and (b.all or 0) > 0 and ((b.magical or 0) > 0 or (b.physical or 0) > 0)
+        end
+        return true
+    end
+
+    -- For the ends of the range, may an unknown crit or Headshot rule skip
+    -- its "false" reading? "false" only takes the crit (or Headshot)
+    -- outcomes away and changes nothing else, so when no source procs every
+    -- time, every shot "false" can fire is one "true" fires too. The mean
+    -- and the chance weigh those shots differently, so they cannot skip it.
+    local function true_covers(k, s)
+        if k == "attack_crits" then
+            for i = 1, #s.crits do
+                if (s.crits[i].chance or 0) >= 100 then return false end
+            end
+            return true
+        end
+        if k == "attack_headshots" then return (s.headshot.chance or 0) < 100 end
+        return false
+    end
+
+    -- Every reading of the facts: a known fact keeps its value, an unknown
+    -- one takes all of its values, the monotone five included. `for_ends`
+    -- allows the shortcut above.
+    local FACT_ORDER = { "ks_scope", "ks_steps", "talent_in_value", "attack_crits", "attack_headshots",
+                         "hit_order", "barrier_rule" }
+    local function all_readings(facts, s, for_ends)
+        local list = { {} }
+        for i = 1, #FACT_ORDER do
+            local k = FACT_ORDER[i]
+            local v = facts and facts[k]
+            local vals = (v ~= nil) and { v } or READINGS[k]
+            if v == nil then
+                if not matters(k, s) then
+                    vals = { READINGS[k][1] }
+                elseif for_ends and true_covers(k, s) then
+                    vals = { true }
+                end
+            end
+            local grown = {}
+            for j = 1, #list do
+                for m = 1, #vals do
+                    local c = {}
+                    for kk, vv in pairs(list[j]) do c[kk] = vv end
+                    c[k] = vals[m]
+                    grown[#grown + 1] = c
+                end
+            end
+            list = grown
+        end
+        return list
+    end
+
+    -- The rolls strictly inside (lo, hi) where some hit reaches a threshold,
+    -- in order. Two builds give each hit's line; each line meets each
+    -- threshold once at most.
+    local function cuts(s, f, o, tb, lo, hi, a, b)
+        local out = {}
+        if not tb or hi <= lo then return out end
+        o.roll = lo
+        build(s, f, o, a)
+        o.roll = hi
+        build(s, f, o, b)
+        local tgt = s.target
+        for i = 1, #a do
+            local m = resist(tgt, a[i].kind)
+            local slope = (b[i].raw - a[i].raw) * m / (hi - lo)
+            if slope > 0 then
+                for j = 1, #tb do
+                    local blk = tb[j]
+                    if blk.kind == a[i].kind then
+                        local r = lo + (blk.min - a[i].raw * m) / slope
+                        if r > lo and r < hi then out[#out + 1] = r end
+                    end
+                end
+            end
+        end
+        table.sort(out)
+        return out
+    end
+
+    -- Both ends of the range over every reading: the least health the shot
+    -- can remove and the most, and (want_hits) the hits of each.
+    local function ends(s, facts, want_hits, tb)
+        local hits, pools, charges = {}, {}, {}
+        local least, most, least_hits, most_hits
+        local function keep(f, o, side)
+            local v = removed(s, f, o, hits, pools, charges)
+            if side ~= "most" and (least == nil or v < least) then
+                least = v
+                if want_hits then least_hits = copy_hits(hits) end
+            end
+            if side ~= "least" and (most == nil or v > most) then
+                most = v
+                if want_hits then most_hits = copy_hits(hits) end
+            end
+        end
+        if not tb then
+            -- the plain path: monotone, so the ends of the dice are the ends
+            local list = readings(facts, "least", s.target)
+            for i = 1, #list do keep(list[i], extreme(s, list[i], "least"), "least") end
+            list = readings(facts, "most", s.target)
+            for i = 1, #list do keep(list[i], extreme(s, list[i], "most"), "most") end
+            return least, most, least_hits, most_hits
+        end
+        -- the careful path: on each piece between two cuts the shot only
+        -- grows, so a piece's least is where it starts and its most just
+        -- before it ends. Every roll looked at is a roll the dice can give,
+        -- so each one serves both ends.
+        local lo = s.base_min or 0
+        local hi = max(lo, s.base_max or lo)
+        local a, b = {}, {}
+        local function try(f, o, roll)
+            o.roll = min(hi, max(lo, roll))
+            keep(f, o)
+        end
+        local list = all_readings(facts, s, true)
+        for i = 1, #list do
+            local f = list[i]
+            outcomes(s, f, function(o)
+                -- both ends of the roll, and just inside them in case a
+                -- threshold sits exactly on one (round numbers make that
+                -- likelier than it sounds: half of 200 at 25% resistance is 75)
+                try(f, o, lo)
+                try(f, o, lo + nudge(lo))
+                try(f, o, hi - nudge(hi))
+                try(f, o, hi)
+                local at = cuts(s, f, o, tb, lo, hi, a, b)
+                for k = 1, #at do
+                    local c = at[k]
+                    try(f, o, c)                -- a piece starts here
+                    try(f, o, c - nudge(c))     -- the piece before ends here
+                    try(f, o, c + nudge(c))     -- in case rounding put the cut a hair early
+                end
+            end)
+        end
+        return least, most, least_hits, most_hits
+    end
+
+    ---------------------------------------------------- mean and chance ---
+
+    local ROLL_POINTS = 8      -- midpoints for the mean over each piece of the roll
+    local BISECT = 24          -- halvings to find the roll that just kills
+
+    -- Mean and kill chance for one reading, summed over every outcome of the
+    -- dice. For one outcome the roll splits into pieces at the cuts (one
+    -- piece when no hit can reach a threshold); on each piece health removed
+    -- grows with the roll, so the chance there is the share of the piece
+    -- above the roll that just kills.
+    local function odds(s, f, hp, tb)
+        local hits, pools, charges = {}, {}, {}
+        local a_hits, b_hits = {}, {}
+        local lo = s.base_min or 0
+        local hi = max(lo, s.base_max or lo)
+        local mean, chance = 0, 0
+        outcomes(s, f, function(o, weight)
+            local function at(roll)
+                o.roll = roll
+                return removed(s, f, o, hits, pools, charges)
+            end
+            if hi <= lo then
+                local v = at(lo)
+                mean = mean + weight * v
+                if v >= hp then chance = chance + weight end
+                return
+            end
+            local list = cuts(s, f, o, tb, lo, hi, a_hits, b_hits)
+            local a = lo
+            for k = 1, #list + 1 do
+                local b = list[k] or hi
+                if b > a then
+                    local share = (b - a) / (hi - lo)
+                    local sum = 0
+                    for j = 1, ROLL_POINTS do sum = sum + at(a + (b - a) * (j - 0.5) / ROLL_POINTS) end
+                    mean = mean + weight * share * sum / ROLL_POINTS
+                    -- One roll weighs nothing, so the piece is judged just
+                    -- inside its ends, clear of a threshold sitting on one.
+                    local first, last = a + nudge(a), b - nudge(b)
+                    if last < first then first, last = (a + b) / 2, (a + b) / 2 end
+                    if at(last) >= hp then
+                        if at(first) >= hp then
+                            chance = chance + weight * share
+                        else
+                            local x, y = first, last       -- at(x) < hp <= at(y)
+                            for _ = 1, BISECT do
+                                local m = (x + y) / 2
+                                if at(m) >= hp then y = m else x = m end
+                            end
+                            chance = chance + weight * (b - y) / (hi - lo)
+                        end
+                    end
+                end
+                a = b
+            end
+        end)
         return mean, chance
     end
 
@@ -505,17 +747,22 @@ do
         local full = opts and opts.full
         local r = {}
         r.hp_impact, r.fly = Shot.HpAtImpact(s)
-        r.least, r.hits_least = bound(s, facts, "least", full)
-        r.most, r.hits_most = bound(s, facts, "most", full)
+        -- the careful path, only when some hit can land on both sides of a
+        -- block's threshold (see "blocks with a threshold")
+        local tb = threshold_blocks(s.target)
+        if tb and not straddles(s, facts, tb) then tb = nil end
+        r.careful = tb ~= nil
+        r.least, r.most, r.hits_least, r.hits_most = ends(s, facts, full, tb)
         r.gap = r.least - r.hp_impact
         r.sure = r.gap >= margin
         if full then
-            -- the cautious reading: every unknown monotone fact at its least,
-            -- every unknown two-way fact at whichever way gives the lower
-            -- answer
-            local list = readings(facts, "least", s.target)
+            -- the cautious reading, the one that gives the lower answer. On
+            -- the plain path that is every unknown monotone fact at its least
+            -- and each unknown two-way fact tried both ways. Across a
+            -- threshold no fact is monotone, so every reading is tried.
+            local list = tb and all_readings(facts, s) or readings(facts, "least", s.target)
             for i = 1, #list do
-                local m, c = odds(s, list[i], r.hp_impact)
+                local m, c = odds(s, list[i], r.hp_impact, tb)
                 if r.mean == nil or m < r.mean then r.mean = m end
                 if r.chance == nil or c < r.chance then r.chance = c end
             end

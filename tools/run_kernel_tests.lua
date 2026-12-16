@@ -350,12 +350,13 @@ do
         return list
     end
 
-    function REF.bounds(s, facts)
+    function REF.bounds(s, facts, n)
+        n = n or 20
         local lo, hi = math.huge, -math.huge
         for _, f in ipairs(REF.readings(facts, false)) do
             REF.outcomes(s, f, function(_, crit, hs, procs)
-                for k = 0, 20 do
-                    local roll = s.base_min + (s.base_max - s.base_min) * k / 20
+                for k = 0, n do
+                    local roll = s.base_min + (s.base_max - s.base_min) * k / n
                     local v = REF.removed(s, f, roll, crit, hs, procs)
                     if v < lo then lo = v end
                     if v > hi then hi = v end
@@ -365,10 +366,13 @@ do
         return lo, hi
     end
 
-    function REF.odds(s, facts, hp)
+    -- `every` tries every reading of the unknown facts, not only the least
+    -- side of the monotone five. Across a threshold that is what cautious
+    -- means; elsewhere it gives the same answer, only slower.
+    function REF.odds(s, facts, hp, n, every)
         local best_mean, best_chance = math.huge, math.huge
-        local N = 400
-        for _, f in ipairs(REF.readings(facts, true)) do
+        local N = n or 400
+        for _, f in ipairs(REF.readings(facts, not every)) do
             local mean, chance = 0, 0
             REF.outcomes(s, f, function(w, crit, hs, procs)
                 local sum, kills = 0, 0
@@ -511,6 +515,184 @@ describe("Sniper/shot - an unknown fact widens the range, it never guesses", fun
                     "a hit removed more than it carried")
                 assert_true(h.removed >= 0, "a hit removed a negative amount")
             end
+        end
+    end)
+end)
+
+describe("Sniper/shot - a block with a threshold", function()
+    -- An Infused Raindrop takes 120 off magical hits of 75 or more, so a
+    -- bigger hit can remove less. These cases came from the lib asks review
+    -- of 16 Dec 2026 (lib_asks_checks/block_threshold_case.lua), where the
+    -- plain path read its least from the low roll and its most from the
+    -- high one and got both wrong. Every fact is measured, so only the dice
+    -- are left.
+    local FACTS = { ks_scope = "attack", ks_steps = true, talent_in_value = true, hit_order = "magic_first",
+                    barrier_rule = "typed_first", attack_crits = false, attack_headshots = false }
+    local function plain(lo, hi, procs, blocks)
+        return snap({ r_value = 300, potency = 0, base_min = lo, base_max = hi, bonus = 0, ks_pct = 0,
+                      distance = 1000, headshot = { chance = 0, damage = 0 }, procs = procs },
+                    { hp = 1000, hp_max = 1000, magic_mult = 1, armor_mult = 1, blocks = blocks })
+    end
+
+    it("a physical block of 50 on hits of 80 or more, roll 60 to 100", function()
+        -- 300 magical, then the attack: 60 to 79.99 passes whole, 80 and up
+        -- loses 50. Least 300 + 30 at roll 80, most just under 300 + 80.
+        local r = Shot.Assassinate(plain(60, 100, {}, { { kind = "physical", amount = 50, min = 80, charges = 1 } }), FACTS)
+        assert_true(r.careful, "should take the careful path")
+        assert_near(r.least, 330, 1e-6, "least")
+        assert_near(r.most, 380, 1e-3, "most")
+    end)
+
+    it("a Brooch at half the attack against a Raindrop, roll 140 to 160", function()
+        -- R's 300 loses 120 to the first charge. The Brooch hit is 70 to 80:
+        -- under 75 it passes whole, from 75 it loses all of it to the second.
+        local raindrop = { { kind = "magical", amount = 120, min = 75, charges = 2 } }
+        local sometimes = Shot.Assassinate(plain(140, 160,
+            { { name = "brooch", chance = 15, fraction = 0.5, kind = "magical" } }, raindrop), FACTS)
+        assert_near(sometimes.least, 180 + 140, 1e-6, "least, no Brooch")
+        assert_near(sometimes.most, 180 + 150 + 75, 1e-3, "most, a Brooch just under 75")
+        local always = Shot.Assassinate(plain(140, 160,
+            { { name = "brooch", chance = 100, fraction = 0.5, kind = "magical" } }, raindrop), FACTS)
+        assert_near(always.least, 180 + 150, 1e-6, "least, the Brooch blocked at roll 150")
+        assert_near(always.most, 180 + 150 + 75, 1e-3, "most")
+    end)
+
+    it("a threshold exactly on the high roll", function()
+        -- Half of 150 is 75, so the Brooch is blocked at the top roll and
+        -- passes whole just under it. Round numbers like these are common.
+        -- The top roll itself is the least; the most is just under it; and
+        -- one roll weighs nothing, so the mean and the chance read the
+        -- straight line 180 + 1.5 x roll. Health 400 dies from roll 146.67.
+        local s = plain(140, 150, { { name = "brooch", chance = 100, fraction = 0.5, kind = "magical" } },
+            { { kind = "magical", amount = 120, min = 75, charges = 2 } })
+        s.target.hp = 400
+        local r = Shot.Assassinate(s, FACTS, { full = true })
+        assert_true(r.careful, "should take the careful path")
+        assert_near(r.least, 180 + 150, 1e-6, "least, the Brooch blocked at roll 150")
+        assert_near(r.most, 180 + 150 + 75, 1e-3, "most, a Brooch just under 75")
+        assert_near(r.mean, 180 + 1.5 * 145, 1e-6, "mean")
+        assert_near(r.chance, (150 - 220 / 1.5) / 10, 1e-4, "chance")
+    end)
+
+    it("a Raindrop that every hit clears keeps the plain path", function()
+        local r = Shot.Assassinate(plain(140, 160, {}, { { kind = "magical", amount = 120, min = 75, charges = 2 } }), FACTS)
+        assert_false(r.careful, "R's 300 always clears 75, so nothing can switch")
+        assert_near(r.least, 180 + 140, 1e-9, "least")
+        assert_near(r.most, 180 + 160, 1e-9, "most")
+    end)
+
+    -- Shots built to cross thresholds: a wide roll, a Raindrop, often a
+    -- Brooch whose magical half sits near 75, now and then a physical block
+    -- with a threshold of its own. Left to chance, the Brooch's half lands
+    -- near 75 in about one shot in five, so most of the time his magic
+    -- resistance is chosen to put it there, and a physical block's threshold
+    -- is set near what the attack does to him. The rest stay random, so the
+    -- plain path still gets its share of the mix.
+    local function threshold_snapshot(r)
+        local base = r(60, 200)
+        local s = snap({
+            r_value = ({ 300, 400, 500 })[math.floor(r(1, 4))], r_talent = (r() < 0.3) and 150 or 0,
+            amp = r(0, 20), potency = 35, base_min = base, base_max = base + r(10, 40), bonus = r(0, 80),
+            ks_pct = r(0, 3), distance = r(300, 3000), aim_left = 1, speed = 2500,
+            headshot = { chance = (r() < 0.2) and 100 or 40, damage = ({ 20, 50, 80, 110 })[math.floor(r(1, 5))] },
+            crits = {}, procs = {},
+        }, {
+            hp = r(300, 1200), hp_max = 3000, regen = 0, heal = 0,
+            magic_mult = r(0.5, 1.0), armor_mult = r(0.4, 1.0), barriers = {},
+            blocks = { { kind = "magical", amount = 120, min = 75, charges = math.floor(r(1, 4)) } },
+        })
+        -- The attack at the middle of the roll, Keen Scope on all of it.
+        local attack = ((s.base_min + s.base_max) / 2 + s.bonus) * (1 + s.ks_pct / 100 * s.distance / 100)
+        if r() < 0.3 then s.crits[1] = { chance = 30, mult = 225 } end
+        if r() < 0.7 then
+            s.procs[#s.procs + 1] = { name = "brooch", chance = (r() < 0.3) and 100 or 15, fraction = 0.5, kind = "magical" }
+            if r() < 0.75 then
+                s.target.magic_mult = math.max(0.25, math.min(1, r(60, 90) / (0.5 * attack)))
+            end
+        end
+        if r() < 0.3 then s.procs[#s.procs + 1] = { name = "chain", chance = 25, damage = 110, kind = "magical", potency = true } end
+        if r() < 0.3 then
+            local at = (r() < 0.6) and attack * s.target.armor_mult * r(0.9, 1.1) or r(80, 250)
+            table.insert(s.target.blocks, 1, { kind = "physical", amount = r(20, 60), min = at, charges = 1 })
+        end
+        if r() < 0.2 then s.target.barriers.magical = r(50, 300) end
+        if r() < 0.15 then s.target.barriers.all = r(50, 200) end
+        return s
+    end
+    local function threshold_facts(r)
+        local f = {}
+        for _, k in ipairs(FACT_KEYS) do
+            local opts = Shot.READINGS[k]
+            if r() < 0.75 then f[k] = opts[math.floor(r(1, #opts + 1))] end
+        end
+        return f
+    end
+    -- How far one step of the reference's roll grid can move the shot: the
+    -- steepest a hit can climb with the roll, times the step.
+    local function grid_slack(s, n)
+        local ks = s.ks_pct / 100 * s.distance / 100
+        local crit = 1
+        for _, c in ipairs(s.crits) do crit = math.max(crit, c.mult / 100) end
+        local frac = 0
+        for _, p in ipairs(s.procs) do frac = frac + (p.fraction or 0) end
+        local slope = (1 + ks) * crit * (s.target.armor_mult + frac * s.target.magic_mult)
+        return 1.5 * slope * (s.base_max - s.base_min) / n + 1e-6
+    end
+
+    it("40 random shots across thresholds: never above the true least, never below the true most", function()
+        -- The reference walks a grid of 600 rolls, so it can sit up to one
+        -- grid step inside the true ends; the kernel must not. Its least can
+        -- only be lower than the grid's, its most only higher, by at most
+        -- the slack of one step.
+        local r = rng(4242)
+        local careful, between, worst_mean, worst_chance = 0, 0, 0, 0
+        for n = 1, 40 do
+            local s = threshold_snapshot(r)
+            local facts = threshold_facts(r)
+            if n % 2 == 0 then
+                -- half the shots put his health inside the range, so the
+                -- chance has a roll to find
+                local pre = Shot.Assassinate(s, facts)
+                local want = pre.least + (pre.most - pre.least) * r(0.05, 0.95)
+                s.target.hp = math.max(1, s.target.hp + want - pre.hp_impact)
+            end
+            local got = Shot.Assassinate(s, facts, { full = true })
+            if got.careful then
+                careful = careful + 1
+                if got.chance > 0.001 and got.chance < 0.999 then between = between + 1 end
+            end
+            local lo, hi = REF.bounds(s, facts, 600)
+            local slack = grid_slack(s, 600)
+            local where = string.format("case %d (careful %s)", n, tostring(got.careful))
+            assert_true(got.least <= lo + 1e-9, string.format("%s: least %.4f above the grid's %.4f", where, got.least, lo))
+            assert_true(lo - got.least <= slack, string.format("%s: least %.4f too far under %.4f", where, got.least, lo))
+            assert_true(got.most >= hi - 1e-9, string.format("%s: most %.4f under the grid's %.4f", where, got.most, hi))
+            assert_true(got.most - hi <= slack, string.format("%s: most %.4f too far over %.4f", where, got.most, hi))
+            local m, c = REF.odds(s, facts, got.hp_impact, 2000, true)
+            worst_mean = math.max(worst_mean, math.abs(got.mean - m))
+            worst_chance = math.max(worst_chance, math.abs(got.chance - c))
+        end
+        print(string.format("        %d careful (%d with a chance strictly between 0 and 1), mean off by %.3f at worst, chance by %.4f",
+            careful, between, worst_mean, worst_chance))
+        assert_true(careful >= 10, "too few shots crossed a threshold to trust this")
+        assert_true(between >= 4, "too few careful shots left the chance any work")
+        assert_true(worst_mean <= 0.5, "mean off by " .. worst_mean)
+        assert_true(worst_chance <= 0.01, "chance off by " .. worst_chance)
+    end)
+
+    it("across thresholds too, every measured world falls inside the unmeasured range", function()
+        local r = rng(77)
+        for _ = 1, 30 do
+            local s = threshold_snapshot(r)
+            local wide = Shot.Assassinate(s, nil)
+            local f = {}
+            for _, k in ipairs(FACT_KEYS) do
+                local opts = Shot.READINGS[k]
+                f[k] = opts[math.floor(r(1, #opts + 1))]
+            end
+            local narrow = Shot.Assassinate(s, f)
+            assert_true(narrow.least >= wide.least - 1e-6, "a measured world removes no less than the unknown least")
+            assert_true(narrow.most <= wide.most + 1e-6, "a measured world removes no more than the unknown most")
         end
     end)
 end)
