@@ -393,7 +393,8 @@ Read moved= of each probe_cast line.
 
     q17_take_aim_stop = {
         setup = [[
-Cast Take Aim, then press its stop ability while it runs.
+Cast Take Aim, then press its stop ability while it runs. The same lines give
+Take Aim's slow on him: ms= with why=on against why=off.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_take_aim", kv = { "why=on" }, show = 4 },
@@ -481,17 +482,92 @@ an ally.
         },
     },
 
+    -- Facts the v7 playbook needs, from the same probe groups.
+
+    headshot_timing = {
+        setup = [[
+Headshot learned. Press Take Aim, then within half a second cast R on a
+target about 3,000 away, so Take Aim (3 s) runs out while the bullet flies
+(2 s aim, 1.2 s flight). Three times or more. Headshot's slow at impact on
+every shot, with Take Aim already off, means the launch decides the Headshot;
+at its normal 40% chance, three in a row would happen about one time in 16.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_shot", kv = { "ev=launch", "take_aim=y" }, min_count = 3,
+              show = 3 },
+            { kind = "has_event", event = "probe_take_aim", kv = { "why=off" }, show = 3 },
+            { kind = "count", event = "probe_shot", kv = { "ev=impact" }, show = 3 },
+            { kind = "count", event = "probe_shot_mod", kv = { "headshot" }, show = 3 },
+        },
+    },
+
+    mask_of_madness = {
+        setup = [[
+Own Mask of Madness and press it, then try the grenade while Berserk runs:
+fired=n with silenced in st= confirms the silence the item text promises.
+Then look in the framework's item settings for a Mask entry that can be
+switched off: a look, no log line.
+]],
+        asserts = {
+            { kind = "has_any", events = { { event = "probe_mod_me", kv = { "ev=create", "madness" } },
+                                           { event = "probe_mod_me", kv = { "ev=create", "berserk" } } },
+              show = 2 },
+            { kind = "count", event = "probe_cast", kv = { "mask_of_madness" }, show = 2 },
+            { kind = "count", event = "probe_cast", kv = { "silenced" }, show = 2 },
+        },
+    },
+
+    grenade_speed = {
+        setup = [[
+Cast the grenade at a spot in range, a few times. Whether it flies to the
+spot or as a line, its line gives spd=, and d= how far it went.
+]],
+        asserts = {
+            { kind = "has_any", events = { { event = "probe_proj_me", kv = { "grenade" } },
+                                           { event = "probe_linear_me" } }, show = 3 },
+            { kind = "count", event = "probe_cast", kv = { "sniper_concussive_grenade" }, show = 2 },
+        },
+    },
+
+    charge_speed = {
+        setup = [[
+An enemy Spirit Breaker with no speed items charges Sniper from 2,500 or
+more, in sight, once for each Charge level (1 to 4). spd= every half second
+by lvl=: the charge speeds up over its first 1.5 s, so the speed is where
+spd= levels off, and avg= at the end mixes in the ramp. A line with
+dormant=y (in the fog) and the first line after it are not speeds.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mover", kv = { "ev=end" }, show = 4 },
+            { kind = "count", event = "probe_mover", kv = { "ev=move" }, show = 6 },
+        },
+    },
+
     shot_distances = {
         setup = [[
 Assassinate a target dummy or a standing bot from 700, 1,500, 2,400 and
 3,000, with each build: no crit item, Daedalus, Daedalus with the +150 talent.
-Turn on the framework's unsafe mode for the per-hit lines.
+Headshot not learned. Turn on the framework's unsafe mode for the per-hit lines.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_shot", kv = { "ev=launch" }, min_count = 12, show = 2 },
             { kind = "has_event", event = "probe_shot", kv = { "ev=end" }, min_count = 12 },
             { kind = "count", event = "probe_shot_hit", show = 4 },
             { kind = "count", event = "probe_shot_mod", show = 2 },
+        },
+    },
+
+    shot_steps = {
+        setup = [[
+Sniper at level 30 with about +100 agility from items, no crit or on-hit item,
+Headshot not learned, Take Aim off, both units standing still. 14 to 16 shots
+spread evenly from 1,300 to 1,500. The attack hit against d= shows a step
+(per full 100) or a slope (smooth).
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_shot", kv = { "ev=launch", "take_aim=n" }, min_count = 14,
+              show = 16 },
+            { kind = "count", event = "probe_shot_hit", show = 32 },
         },
     },
 

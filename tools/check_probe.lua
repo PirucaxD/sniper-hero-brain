@@ -518,6 +518,31 @@ expect(l, "threats: BKB, both states", "probe_immune", "unit=axe", "mi=y", "di=y
 enemy.states = {}
 enemy.mods = {}
 
+-- A charge of his own: the enemy's speed from his position (v7 playbook)
+
+since_mark()
+local CHARGE = new_ability("spirit_breaker_charge_of_darkness", { level = 3 })
+local bara = new_unit({ name = "npc_dota_hero_spirit_breaker", hero = true, team = 3, pos = V(0, 4200),
+                        ms = 690 })
+local run = new_mod("modifier_spirit_breaker_charge_of_darkness", { caster = bara, ability = CHARGE })
+cb.OnModifierCreate(bara, run)
+for _ = 1, 60 do
+    bara.pos = V(0, bara.pos.y - 23)          -- 23 units a frame at 30 frames: 690 a second
+    tick(1)
+end
+cb.OnModifierDestroy(bara, run)
+bara.pos = V(9000, 9000)
+l = since_mark()
+expect(l, "charge: start beyond 3,000", "probe_mover", "ev=start", "unit=spirit_breaker", "lvl=3",
+    "ms=690", "d_me=4200", "dormant=n")
+expect(l, "charge: speed from the position", "probe_mover", "ev=move", "spd=690", "lvl=3")
+expect(l, "charge: end with the average", "probe_mover", "ev=end", "path=1380", "avg=690")
+check("charge: the target's mark is no mover", #find(l, "probe_mover", "vision") == 0)
+check("charge: its start past 3,000 has no watched line",
+    #find(l, "probe_mod_hero", "ev=create", "unit=spirit_breaker") == 0)
+expect(l, "charge: its end inside 3,000 has one, with level and speed", "probe_mod_hero", "ev=destroy",
+    "unit=spirit_breaker", "lvl=3", "ms=690")
+
 -- Take Aim (Q-17) and Assassinate at range (Q-19)
 
 since_mark()
@@ -555,6 +580,29 @@ expect(l, "take aim: off", "probe_take_aim", "why=off", "hidden=y", "ms=300")
 expect(l, "R: aim starts", "probe_r_cast", "ev=start", "n=1", "tgt=axe", "src=brain", "range=3000")
 expect(l, "R: aim ends past 3,000 and fires", "probe_r_cast", "ev=end", "n=1", "launched=y", "aim=2.00",
     "d0=2022", "d_end=3320")
+
+-- His other projectiles: the grenade's speed, whichever way it flies (v7 playbook)
+
+local GRENADE = new_ability("sniper_concussive_grenade", { level = 4 })
+local ETHEREAL = new_ability("item_ethereal_blade", { cd = 0 })
+since_mark()
+-- The grenade is a point cast: no target, only the spot it flies to.
+cb.OnProjectile({ source = me, target_loc = V(480, 360), ability = GRENADE, moveSpeed = 2500,
+                  isAttack = false, name = "sniper_concussive_grenade", handle = 78, maxImpactTime = T + 0.24 })
+cb.OnProjectile({ source = me, target = ally, ability = ETHEREAL, moveSpeed = 1275, isAttack = false,
+                  name = "item_ethereal_blade", handle = 80, maxImpactTime = T + 0.47 })
+cb.OnProjectile({ source = me, target = enemy, isAttack = true, moveSpeed = 3000, handle = 79 })
+cb.OnLinearProjectileCreate({ source = me, name = "sniper_grenade_line", velocity = V(0, 2500),
+                              distance = 900 })
+local g = since_mark()
+expect(g, "grenade: tracking projectile to a spot", "probe_proj_me", "ab=sniper_concussive_grenade",
+    "spd=2500", "tgt=-", "d=600", "impact_in=0.240")
+expect(g, "his projectile at a unit", "probe_proj_me", "ab=item_ethereal_blade", "spd=1275",
+    "tgt=crystal_maiden", "d=600", "impact_in=0.470")
+check("grenade: his attacks are not logged", #find(g, "probe_proj_me", "spd=3000") == 0)
+expect(g, "grenade: line projectile", "probe_linear_me", "name=sniper_grenade_line", "spd=2500",
+    "dist=900")
+for _, line in ipairs(g) do l[#l + 1] = line end
 
 -- The shot
 

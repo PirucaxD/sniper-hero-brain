@@ -134,10 +134,12 @@ Two families live in the file. The brain's regression scenarios
 (`bara_charge_1v1`, `combo_dispatch_basic`, `combo_teamfight`, ...) hold
 the log line that proves a fix, so a later build that stops writing it
 fails loudly. The probe scenarios (`probe_boot`, `q01_rate` to
-`q24_ally_disable`, `shot_distances`, `shot_barriers`, `kill_refund`,
-`zone_ticks`, `zone_stack`) pair with `probes/SniperProbe.lua`: each checks
-that the run produced the lines its question needs and prints them under
-the result. A `count` line never fails. It is there for questions where
+`q24_ally_disable`, `shot_distances`, `shot_steps`, `shot_barriers`,
+`kill_refund`, `zone_ticks`, `zone_stack`, and the facts the v7 playbook
+asked for: `headshot_timing`, `mask_of_madness`, `grenade_speed`,
+`charge_speed`) pair with `probes/SniperProbe.lua`: each checks that the
+run produced the lines its question needs and prints them under the result.
+A `count` line never fails. It is there for questions where
 either outcome is the answer, such as whether the brain sees a Hook at all.
 
 This file holds Sniper's scenarios and differs from the Bex copy.

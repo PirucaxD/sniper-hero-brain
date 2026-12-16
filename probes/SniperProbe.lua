@@ -25,10 +25,12 @@
 --   threats    Q-04 Q-06 Q-07 Q-08 Q-09 Q-14 Q-20 Q-23 Q-24
 --                     modifiers on him, debuffs on allies near him, enemy
 --                     cast animations and gestures, enemy immunity states,
---                     big health drops on him
+--                     big health drops on him, and how fast an enemy moves
+--                     under a charge of his own (Charge of Darkness)
 --   turn       Q-15   time from a move order to facing the spot
 --   abilities  Q-13 Q-17 Q-19   each Assassinate aim from start to end; Take
---                     Aim's stop ability
+--                     Aim's stop ability and his speed with it on; the speed
+--                     of his own projectiles (the grenade)
 --   shot       v7     each Assassinate: what the shot model needs to predict
 --                     it, each hit, and the cooldown after a kill
 --   zone       v7     each Shrapnel: what the game creates for it, and when
@@ -70,6 +72,9 @@ local WATCH = {
     "shallow_grave", "false_promise", "aeon_disk", "lotus", "hex", "sheep", "voodoo",
 }
 local IMMUNE_WORDS = { "immune", "black_king_bar", "repel", "aeon" }
+-- Watched names that carry the hero who cast them on himself. The probe
+-- follows his speed while it lasts (probe_mover).
+local MOVER_WORDS = { "charge_of_darkness" }
 
 -- At most this many lines a second for the whole script; the rest are
 -- counted and reported as probe_dropped.
@@ -86,7 +91,7 @@ local P = {
     orders = { sec = -1 },
     anim_cap = {},
     mod_born = {}, immune = {}, immune_next = 0,
-    hp_last = nil,
+    hp_last = nil, movers = {},
     turn = nil,
     r_ab = nil, q_ab = nil, ab_next = 0,
     r_order = nil, r_cast = nil, r_cast_n = 0, r_launch_t = nil,
@@ -798,6 +803,61 @@ local QUIET_SEQ = { "run", "idle", "walk", "flail", "death", "spawn", "turn" }
 
 local zone_mod, shot_mod   -- set with the zones and the shots, below
 
+-- Movers: an enemy hero under a charge he cast on himself. His speed comes
+-- from his position every half second, next to what the API reports. In
+-- the fog his position stands still: those lines read 0 with dormant=y,
+-- and the first line after the fog reads the whole jump.
+local function mover_end(key, m, t)
+    P.movers[key] = nil
+    local pos = origin(m.u)
+    if pos ~= nil and m.pos ~= nil then m.path = m.path + d2(m.pos, pos) end
+    local dt = t - m.t0
+    plog("probe_mover", "ev", "end", "unit", uname(m.u), "mod", m.name, "lvl", m.lvl,
+        "dur", f2(dt), "path", f0(m.path), "avg", dt > 0 and f0(m.path / dt) or "?",
+        "d_me", f0(dist(P.me, m.u)))
+end
+
+local function mover_mod(entity, mod, name, created, t)
+    local key = idx(entity)
+    if key == nil then return end
+    if not created then
+        local m = P.movers[key]
+        if m ~= nil and m.name == name then mover_end(key, m, t) end
+        return
+    end
+    if not is_enemy_hero(entity) then return end
+    local caster = call(Modifier.GetCaster, mod)
+    if caster == nil or not same(caster, entity) then return end
+    local ab = call(Modifier.GetAbility, mod)
+    local m = { u = entity, name = name, lvl = ab and call(Ability.GetLevel, ab) or nil,
+                t0 = t, t = t, pos = origin(entity), path = 0, n = 0 }
+    P.movers[key] = m
+    plog("probe_mover", "ev", "start", "unit", uname(entity), "mod", name, "lvl", m.lvl,
+        "ms", f0(call(NPC.GetMoveSpeed, entity)), "d_me", f0(dist(P.me, entity)),
+        "dormant", yn(call(Entity.IsDormant, entity)))
+end
+
+local function mover_tick(t)
+    for key, m in pairs(P.movers) do
+        if t - m.t0 > 20 then
+            P.movers[key] = nil
+        elseif t - m.t >= 0.5 then
+            local pos = origin(m.u)
+            if pos ~= nil and m.pos ~= nil then
+                local step = d2(m.pos, pos)
+                m.path = m.path + step
+                if m.n < 16 then
+                    m.n = m.n + 1
+                    plog("probe_mover", "ev", "move", "unit", uname(m.u), "lvl", m.lvl,
+                        "spd", f0(step / (t - m.t)), "ms", f0(call(NPC.GetMoveSpeed, m.u)),
+                        "d_me", f0(dist(P.me, m.u)), "dormant", yn(call(Entity.IsDormant, m.u)))
+                end
+            end
+            m.t, m.pos = t, pos
+        end
+    end
+end
+
 local function on_mod(entity, mod, created)
     rate_event(created and "mod_create" or "mod_destroy")
     local me = P.me
@@ -832,13 +892,18 @@ local function on_mod(entity, mod, created)
     end
     if P.on.shot and shot_mod ~= nil then shot_mod(entity, name, created, t) end
     if not P.on.threats or not is_hero(entity) then return end
+    -- A charge can start far beyond the 3,000 below.
+    if has_word(name, MOVER_WORDS) then mover_mod(entity, mod, name, created, t) end
     local d = dist(me, entity)
     if d == nil or d > 3000 then return end
-    -- A watched name on any hero, ally or enemy: both ends of it.
+    -- A watched name on any hero, ally or enemy: both ends of it, with the
+    -- level of the ability behind it and the hero's move speed then.
     if has_word(name, WATCH) then
+        local ab = call(Modifier.GetAbility, mod)
         plog("probe_mod_hero", "ev", created and "create" or "destroy", "unit", uname(entity),
             "enemy", yn(is_enemy_hero(entity)), "mod", name,
             "caster", created and uname(call(Modifier.GetCaster, mod)) or nil,
+            "lvl", ab and call(Ability.GetLevel, ab) or nil, "ms", f0(call(NPC.GetMoveSpeed, entity)),
             "d_me", f0(d), "st", state_flags(entity))
         return
     end
@@ -881,14 +946,22 @@ end
 
 local function on_linear(data)
     rate_event("linear")
-    if not P.on.threats or type(data) ~= "table" or P.me == nil then return end
+    if type(data) ~= "table" or P.me == nil then return end
     local src = data.source
-    if not is_enemy_hero(src) then return end
+    local v = data.velocity
+    local spd = v and f0(math.sqrt(v.x * v.x + v.y * v.y)) or "?"
+    -- His own, for the speed of the grenade if it flies as a line.
+    if src ~= nil and same(src, P.me) then
+        if P.on.abilities then
+            plog("probe_linear_me", "name", tostring(data.name), "spd", spd, "dist", f0(data.distance))
+        end
+        return
+    end
+    if not P.on.threats or not is_enemy_hero(src) then return end
     local d = dist(P.me, src)
     if d == nil or d > 3000 then return end
-    local v = data.velocity
     plog("probe_linear", "src", uname(src), "name", tostring(data.name), "d_src", f0(d),
-        "spd", v and f0(math.sqrt(v.x * v.x + v.y * v.y)) or "?", "dist", f0(data.distance))
+        "spd", spd, "dist", f0(data.distance))
 end
 
 local function hp_me_tick()
@@ -1128,6 +1201,14 @@ local function on_projectile(data)
             local t = now()
             P.r_launch_t = t
             if P.on.shot then shot_start(data, t) end
+        elseif P.on.abilities then
+            -- Any other projectile of his: the grenade's speed, for one. A
+            -- point cast like the grenade has no target, only target_loc.
+            local impact = data.maxImpactTime
+            local to = data.target and origin(data.target) or data.target_loc
+            plog("probe_proj_me", "name", tostring(data.name), "ab", an, "spd", f0(data.moveSpeed),
+                "tgt", data.target and uname(data.target) or "-", "d", f0(d2(origin(me), to)),
+                "impact_in", f3(type(impact) == "number" and (impact - now()) or nil))
         end
         return
     end
@@ -1428,6 +1509,7 @@ end
 local function threats_step(t)
     hp_me_tick()
     immune_tick(t)
+    mover_tick(t)
 end
 
 local function abilities_step(t)
