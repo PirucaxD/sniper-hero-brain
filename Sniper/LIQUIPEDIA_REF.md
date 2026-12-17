@@ -2,7 +2,7 @@
 
 **Source:** https://liquipedia.net/dota2/Sniper
 **Fetched:** 2026-05-13
-**Patch:** 7.41
+**Patch:** 7.41. Two numbers below are 7.42a's, from the game data, and say so; the rest is still 7.41.
 
 This file is the cross-reference for brain code that depends on Sniper ability mechanics. Update when patch notes change Sniper. Keys to check: Q radius (level-dependent!), R cast point (Scepter cuts it), D is shard-gated.
 
@@ -18,7 +18,7 @@ This file is the cross-reference for brain code that depends on Sniper ability m
 | Effect delay (zone arms after) | 1.2s |
 | Damage per second | 30 / 45 / 60 / 75 |
 | Total damage over 10s | 330 / 495 / 660 / 825 |
-| Movement speed slow | 12% / 18% / 24% / 30% |
+| Movement speed slow | 10% / 15% / 20% / 25% (7.42a; 12/18/24/30 in 7.41) |
 | Zone duration | 10s |
 | Charge replenish | 35s |
 | Number of charges | 3 |
@@ -56,7 +56,7 @@ This file is the cross-reference for brain code that depends on Sniper ability m
 | Field | Value |
 |---|---|
 | Cast animation | Instant (0 + 0) |
-| Cooldown | 20 / 18 / 16 / 14 |
+| Cooldown | 22 / 20 / 18 / 16 (7.42a; 20/18/16/14 in 7.41) |
 | Mana cost | 50 |
 | Duration | 3s |
 | Passive attack range bonus | 160 / 240 / 320 / 400 |
@@ -77,11 +77,14 @@ This file is the cross-reference for brain code that depends on Sniper ability m
   vulnerable to ganks during the 3s active window.
 - The +140 attack range used in `atk_range_with_e` is approximate - actual passive bonus is 160 (L1) → 400 (L4). Code constant is too conservative late game.
 - Active attack range jumps to 785-1250 - this is the BURST range during Take Aim's 3s window.
-- **MODIFIER NAMES (v6.15.147, user-confirmed):** Take Aim has TWO modifiers.
+- **MODIFIER NAMES (v6.15.147, user-confirmed; the buff's name corrected in
+  v6.15.303):** Take Aim has TWO modifiers.
   `modifier_sniper_take_aim` is the **always-on PASSIVE** (the attack-range
-  bonus) - present every tick once E is leveled. `modifier_sniper_take_aim_active`
-  is the **3s ACTIVE buff**. An "is Take Aim active" check MUST test only
-  `_active` - testing the bare name is permanently true (it broke
+  bonus) - present every tick once E is leveled. The **3s ACTIVE buff** is
+  `modifier_sniper_take_aim_bonus` in 7.42a: the owner's run of v6.15.298
+  showed it at each Take Aim (duration 3.00), and
+  `modifier_sniper_take_aim_active` never. An "is Take Aim active" check MUST
+  test only the buff - testing the bare name is permanently true (it broke
   `self_take_aim_state` - the Team Fight E never fired).
 
 ---
