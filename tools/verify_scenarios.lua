@@ -781,12 +781,45 @@ tick after arming.
 
     zone_stack = {
         setup = [[
-Cast two Shrapnels on the same spot over a standing target, the second one
-second after the first.
+Cast two Shrapnels on the same spot over a standing target, the second 1.5 s
+after the first, and leave the target inside until the second one ends.
+While both are live, compare dhp with one zone's. Then the first tick after
+zone 1's last own one tells whose clock ticks him: ages= lists each live
+zone's age, newest first, and zone 1's age at that tick is about 12.25 if
+zone 1's clock carried on, about 11.75 on zone 2's own beat, and about 11.4
+for a fresh clock. A 1 s gap puts both zones on the same beat and cannot
+tell these apart. probe_zone ev=end comes 12.5 s after the cast, after the
+zone is gone: read the ages, not that line.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_zone", kv = { "ev=cast" }, min_count = 2 },
             { kind = "has_event", event = "probe_zone_hp", pattern = "zones=%d+@%d+,", show = 6 },
+            -- The ticks of a target in two zones, with the casts, in log order.
+            { kind = "timeline", show = 120, events = {
+                { event = "probe_zone", kv = { "ev=cast" } },
+                { event = "probe_zone_hp", pattern = "zones=%d+@%d+," },
+            } },
+        },
+    },
+
+    zone_keep = {
+        setup = [[
+Optional. One Shrapnel on an enemy hero you move: after a few ticks, walk him
+well out of the circle and back in after about 0.5 s, then again after about
+1.5 s. probe_zone_hp logs his ticks only (and probe_zone_hit each hit, with
+unsafe mode). A tick as he comes back, off the beat of his earlier ticks,
+means a fresh clock; his next tick on the old beat means the clock was kept
+while he was out. Do each gap twice: a return that happens to land on the
+old beat reads as kept.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_zone", kv = { "ev=cast" } },
+            { kind = "has_event", event = "probe_zone_hp", min_count = 4 },
+            { kind = "timeline", show = 400, events = {
+                { event = "probe_zone", kv = { "ev=cast" } },
+                { event = "probe_zone_hp" },
+                { event = "probe_zone_hit" },
+            } },
         },
     },
 }
