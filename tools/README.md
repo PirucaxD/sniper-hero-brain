@@ -135,16 +135,20 @@ Two families live in the file. The brain's regression scenarios
 the log line that proves a fix, so a later build that stops writing it
 fails loudly. The probe scenarios (`probe_boot`, `q01_rate` to
 `q24_ally_disable`, `shot_distances`, `shot_steps`, `shot_barriers`,
-`kill_refund`, `zone_ticks`, `zone_stack`, and the facts the v7 playbook
-asked for: `headshot_timing`, `mask_of_madness`, `grenade_speed`,
-`charge_speed`, `tusk_snowball`) pair with `probes/SniperProbe.lua`: each
-checks that the run produced the lines its question needs and prints them
-under the result.
+`kill_refund`, `zone_ticks`, `zone_stack`, `zone_keep`, and the facts the
+v7 playbook and the hot fixes asked for: `headshot_timing`,
+`mask_of_madness`, `grenade_speed`, `charge_speed`, `tusk_snowball`,
+`pounce_leash`) pair with `probes/SniperProbe.lua`: each checks that the
+run produced the lines its question needs and prints them under the result.
 A `count` line never fails. It is there for questions where
 either outcome is the answer, such as whether the brain sees a Hook at all.
 A `timeline` never fails either: it prints the lines of several events in
 log order, so what the brain did can be read against what the probe saw
-(`tusk_snowball` ends with one).
+(`tusk_snowball` ends with one). A `between` line, also never failing,
+takes three events and says for each line of the last whether a line of
+the middle one came after the nearest line of the first before it:
+`pounce_leash` asks it whether the brain saw Slark's leap between his
+Pounce gesture and the leash.
 
 This file holds Sniper's scenarios and differs from the Bex copy.
 

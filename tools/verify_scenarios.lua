@@ -34,6 +34,10 @@
 --                order, for reading what the brain did against what the
 --                probe saw (brain lines carry no clock, so order is all
 --                there is)
+--   between      never fails: for each line of `last`, whether a line of
+--                `mid` came after the nearest line of `first` before it.
+--                Did the brain see a modifier between the cast it saw and
+--                the hit? Log order again, for the same reason
 -- `show = N` prints up to N of the matching lines under the result.
 
 local DEFAULT_LOG = [[C:\Umbrella\debug.log]]
@@ -115,6 +119,11 @@ end
 -- with its switches on, and the brain's verbosity at 3 unless they say 1.
 
 local NO_LUA_ERROR = { kind = "no_event_raw", event = "attempt to call a nil value" }
+
+-- The brain's modseen line for Slark's leap. Its keys come in any order, so
+-- the name can end the line; the frontier keeps modifier_slark_pounce_leash
+-- out.
+local POUNCE_SEEN = "mod=modifier_slark_pounce%f[^%w_]"
 
 local scenarios = {
 
@@ -730,7 +739,11 @@ move broke the leash; moved= says how far he got. A save after the leash is
 worth building only if it does. From v6.15.305 the Pounce reaches the brain
 as a gesture: anim_gap_close_on_me ability=slark_pounce and a save
 (layer2_save intent=gap_close_slark_pounce); up to 304 nothing. The leash
-itself still draws only threat_unrecognized.
+itself still draws only threat_unrecognized. Slark's own modifier in the
+air, modifier_slark_pounce, reaches the brain if its modseen line shows
+(verbosity 3). The between line says, for each leash, whether one came
+after Slark's Pounce gesture. Brain lines carry no clock: one just above
+the gesture in the timeline may be the same frame, logged first.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_mod_me", kv = { "ev=create", "mod=modifier_slark_pounce_leash" },
@@ -744,9 +757,16 @@ itself still draws only threat_unrecognized.
             { kind = "count", event = "anim_gap_close_on_me", kv = { "ability=slark_pounce" }, show = 3 },
             { kind = "count", event = "layer2_save", kv = { "intent=gap_close_slark_pounce" }, show = 3 },
             { kind = "count", event = "threat_unrecognized", kv = { "slark_pounce_leash" }, show = 2 },
+            -- Slark's leap as the brain sees it, at verbosity 3
+            { kind = "count", event = "modseen", pattern = POUNCE_SEEN, show = 3 },
+            { kind = "between", show = 8,
+              first = { event = "probe_gesture", kv = { "unit=slark", "seq=pounce_anim" } },
+              mid = { event = "modseen", pattern = POUNCE_SEEN },
+              last = { event = "probe_mod_me", kv = { "ev=create", "mod=modifier_slark_pounce_leash" } } },
             { kind = "timeline", show = 80, events = {
                 { event = "probe_gesture", kv = { "unit=slark" } },
                 { event = "probe_anim", kv = { "unit=slark" } },
+                { event = "modseen", pattern = POUNCE_SEEN },
                 { event = "probe_mod_me", kv = { "pounce" } },
                 { event = "probe_cast", kv = { "ab=item_" } },
                 { event = "anim_gap_close_on_me", kv = { "slark_pounce" } },
@@ -845,19 +865,32 @@ zone is gone: read the ages, not that line.
 
     zone_keep = {
         setup = [[
-Optional. One Shrapnel on an enemy hero you move: after a few ticks, walk him
-well out of the circle and back in after about 0.5 s, then again after about
-1.5 s. probe_zone_hp logs his ticks only (and probe_zone_hit each hit, with
-unsafe mode). A tick as he comes back, off the beat of his earlier ticks,
-means a fresh clock; his next tick on the old beat means the clock was kept
-while he was out. Do each gap twice: a return that happens to land on the
-old beat reads as kept.
+One Shrapnel and one enemy hero you move, with no other zone live. Start
+him outside the circle and walk him in once the zone is up (1.2 s after the
+cast): the 298 test run never saw a walk-in, since its late ticks were all
+heroes who died in a zone and came back on the spot. After a few ticks,
+walk him well out and back in after about 0.5 s, then after about 1.5 s,
+each gap twice. For each entry, probe_zone_mod ev=create gives the frame
+the slow lands and how deep he is then (d_spot, against radius= on the
+cast line). A probe_zone_hit or probe_zone_hp in that frame is a tick on
+entry; ticks 1 s apart from it are his own clock. For each exit, ev=destroy
+gives when the slow comes off and how far out he is. A return with no
+destroy before it, and his next tick on the old beat, means the clock was
+kept while he was out; a return that happens to land on the old beat reads
+as kept, hence two of each gap. Keep Sniper's attacks off him, since
+probe_zone_hp logs every health drop within 650 of the center (with unsafe
+mode, probe_zone_hit logs each Shrapnel hit alone).
 ]],
         asserts = {
             { kind = "has_event", event = "probe_zone", kv = { "ev=cast" } },
             { kind = "has_event", event = "probe_zone_hp", min_count = 4 },
+            -- The walk-in and at least one return
+            { kind = "has_event", event = "probe_zone_mod",
+              kv = { "ev=create", "cls=C_DOTA_Unit_Hero_", "mod=modifier_sniper_shrapnel_slow" }, min_count = 2,
+              show = 6 },
             { kind = "timeline", show = 400, events = {
                 { event = "probe_zone", kv = { "ev=cast" } },
+                { event = "probe_zone_mod", kv = { "cls=C_DOTA_Unit_Hero_", "mod=modifier_sniper_shrapnel_slow" } },
                 { event = "probe_zone_hp" },
                 { event = "probe_zone_hit" },
             } },
@@ -933,6 +966,27 @@ for _, a in ipairs(scenario.asserts) do
         print(string.format("  [INFO] timeline of %d events: %d lines%s", #a.events, #got,
             #got > (a.show or 0) and string.format(", the first %d", a.show or 0) or ""))
         show_lines(got, a.show)
+    elseif a.kind == "between" then
+        -- A `first` line opens a span and the next `last` line closes it. A
+        -- later `first` reopens it, so each `last` pairs with the nearest
+        -- `first` before it; a `last` with no open span is not counted.
+        local open, seen, spans, hits, rows = nil, false, 0, 0, {}
+        for _, line in ipairs(log) do
+            if line_matches(line, a.first) then
+                open, seen = line, false
+            elseif open ~= nil and line_matches(line, a.mid) then
+                seen = true
+            elseif open ~= nil and line_matches(line, a.last) then
+                spans = spans + 1
+                if seen then hits = hits + 1 end
+                rows[#rows + 1] = string.format("%s: t=%s to t=%s", seen and "yes" or "no",
+                    open:match("| t=([%d.]+)") or "?", line:match("| t=([%d.]+)") or "?")
+                open = nil
+            end
+        end
+        print(string.format("  [INFO] between %s and %s: %s in %d of %d", describe(a.first),
+            describe(a.last), describe(a.mid), hits, spans))
+        for i = 1, math.min(a.show or 0, #rows) do print("         " .. rows[i]) end
     end
 end
 print(string.format("\n%d assertions, %d failures.", #scenario.asserts, fail))
