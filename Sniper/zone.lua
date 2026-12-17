@@ -66,7 +66,11 @@
 ---            once. [VERIFY]
 ---  stack     true: a second zone over the same spot adds its own ticks.
 ---            Leave it nil until measured: the planner then counts no tick
----            from the new zone while he stands in a live one. [VERIFY]
+---            from the new zone while he stands in a live one. That much
+---            the owner saw in the v6.15.82 demo: three zones on one spot
+---            dealt what one did (v6.15.84's notes). Still open is the beat
+---            he is on once the old zone ends: the walk keeps the one the
+---            new zone started on him. [VERIFY]
 ---  A tick deals dps * tick before his magic resistance (measured: 60 at
 ---  0.659 took 40). A live zone seemed to tick at the current level's
 ---  damage after a level-up (seen once, not checked).
