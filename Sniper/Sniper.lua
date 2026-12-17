@@ -5303,8 +5303,11 @@ state.starter_tick = function(force)
     -- the gate uses the always-on base+passive range and pre_r_dmg is stable.
     -- v6.15.303: with the buff read under its 7.42a name this runs at last;
     -- up to 302 it never did, so the autos Take Aim alone let reach counted.
+    -- v6.15.304: the buff is read once, here, with its time left (nil while
+    -- it is down); the R-need check below uses that too.
+    local ta_left = state.mod_time_left(state.self_npc, state.TAKE_AIM_BUFF)
     local stable_atk_range = ctx.atk_range or 0
-    if self_take_aim_state() then
+    if ta_left then
         stable_atk_range = stable_atk_range
             - state.item_kv(ability(A.E), "active_attack_range_bonus", 300)
     end
@@ -5337,7 +5340,18 @@ state.starter_tick = function(force)
     local r_horizon    = r_cast_point() * 1.5 + 0.3
     local ttk_autos    = (hp_loss_rate > 0)
         and (tgt_hp_now / hp_loss_rate) or math.huge
-    local r_needed = (not autos_hit) or (ttk_autos > r_horizon)
+    -- v6.15.304: one exception to `not autos_hit`. A hero beyond Sniper's
+    -- own range but inside Take Aim's buffed range takes the autos only
+    -- while the buff lasts. R waits for them when they will kill him before
+    -- the buff ends (ta_autos). When the buff would end first, R goes now,
+    -- not once the buff is gone with its 2 s cast still to come. A buff
+    -- whose end cannot be read counts as lasting; r_horizon caps the wait.
+    local ta_autos = (not autos_hit) and ta_left ~= nil and not fleeing
+        and (ctx.d or math.huge) <= (ctx.atk_range or 0)
+        and ttk_autos <= ta_left
+    local r_needed = (not (autos_hit or ta_autos)) or (ttk_autos > r_horizon)
+    local ta_left_tag = (ta_left == nil and "-")
+        or (ta_left == math.huge and "?") or string.format("%.1f", ta_left)
 
     -- R-safety (fleeing-R only): refuse R into magic immunity (unless BKB
     -- expires within the 2s cast) or a ready/soon escape item.
@@ -5567,6 +5581,8 @@ state.starter_tick = function(force)
             loss      = string.format("%.0f", hp_loss_rate),
             ttk       = string.format("%.1f", math.min(ttk_autos, 99)),
             r_need    = r_needed and "y" or "n",
+            -- v6.15.304: seconds left on Take Aim's buff ("-" when down).
+            ta_left   = ta_left_tag,
             r_block   = r_block or "-",
             r_danger  = aim_why or "-",
             e_reach   = ctx.ready_e and state.take_aim_tag(target) or "-",
@@ -5609,6 +5625,7 @@ state.starter_tick = function(force)
         loss      = string.format("%.0f", hp_loss_rate),
         ttk       = string.format("%.1f", math.min(ttk_autos, 99)),
         r_need    = r_needed and "y" or "n",
+        ta_left   = ta_left_tag,
         r_block   = r_block or "-",
         r_danger  = aim_why or "-",
         e_reach   = ctx.ready_e and state.take_aim_tag(target) or "-",
@@ -12276,6 +12293,6 @@ for cb_name, cb_fn in pairs(callbacks) do
     end
 end
 
-LOG:info("Sniper brain v6.15.303 loaded — TAKE AIM'S BUFF IS READ UNDER ITS 7.42A NAME. v6.15.303: Take Aim's 3 s buff is modifier_sniper_take_aim_bonus in 7.42a, as the owner's test run showed; the brain looked for modifier_sniper_take_aim_active, which never appears, so Take Aim never read as up. Now the R finisher no longer counts autos that reach a hero only through the buff (the v6.15.180 rule, which never ran until now), so during the buff R goes on a hero beyond Sniper's own range once it alone kills him. Log: the teamfight lines carry ta=y and saves log save_take_aim_active while the buff is up.")
+LOG:info("Sniper brain v6.15.304 loaded — R WAITS FOR TAKE AIM'S AUTOS WHEN THEY KILL BEFORE IT ENDS. v6.15.304: A hero beyond Sniper's own range but inside Take Aim's buffed range takes his autos only while the buff lasts. With 303 the R finisher stopped counting them, so R went on such a hero as soon as it alone could kill him. Now R waits for those autos when they will kill him before the buff ends, and goes at once when the buff would end first, not after it with its 2 s cast still to come. Log: both starter lines carry ta_left, the seconds left on the buff (- when down), beside ttk.")
 
 return callbacks
