@@ -844,6 +844,8 @@ do
     -- still blocked the next charge. Times are game times.
 
     ---Remember one verified zone. `ledger` is a plain list ({} to start).
+    ---`ends_at` is when it stops ticking, armed_at + duration + the tail
+    ---(Zone.RULES.tail): a new zone's ticks wait until then.
     function Zone.Remember(ledger, x, y, radius, armed_at, ends_at)
         ledger[#ledger + 1] = { x = x, y = y, r = radius, armed_at = armed_at, ends_at = ends_at }
         return ledger
