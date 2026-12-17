@@ -290,6 +290,82 @@ function ItemSaves.diffusal_blade(cfg)
     end }
 end
 
+-- Bex v0.3.1 (implementation plan phase 3, ledger L-011): the 7.42 items and
+-- the heals. Five builders; the 24 above are unchanged. An entry that no
+-- chain names is never walked, so a hero whose chains do not list these
+-- names fires none of them.
+
+-- Caduceus (patch 7.42): Force Staff's 600 push, one cooldown shared with
+-- Force Staff. On herself it goes through cfg.self_push like Force Staff.
+function ItemSaves.caduceus(cfg)
+    return { short = "caduceus", fire = function(intent, threat_caster)
+        local it = cfg.item("item_caduceus"); if not it then return false end
+        if cfg.self_push then
+            return cfg.self_push(intent, it, "item_caduceus", 600, threat_caster)
+        end
+        return cfg.issue_self(intent, it)
+    end }
+end
+-- Magic Wand, and Magic Stick through opts.item: no target, and only with
+-- cfg.wand_min_charges charges or more (1 when the hero sets none), read
+-- with Item.GetCurrentCharges at fire time.
+function ItemSaves.magic_wand(cfg, opts)
+    local item  = (opts and opts.item)  or "item_magic_wand"
+    local short = (opts and opts.short) or "wand"
+    return { short = short, fire = function(intent)
+        local it = cfg.item(item); if not it then return false end
+        local need = cfg.wand_min_charges or 1
+        local ok, n = pcall(Item.GetCurrentCharges, it)
+        if not ok or type(n) ~= "number" or n < need then
+            cfg.tlog(3, "wand_skip_charges", { item = item, charges = tostring(ok and n or nil), need = need })
+            return false
+        end
+        return cfg.issue_no_target(intent, it)
+    end }
+end
+function ItemSaves.faerie_fire(cfg)
+    return { short = "faerie", fire = function(intent)
+        local it = cfg.item("item_faerie_fire"); if not it then return false end
+        return cfg.issue_no_target(intent, it)
+    end }
+end
+function ItemSaves.cheese(cfg)
+    return { short = "cheese", fire = function(intent)
+        local it = cfg.item("item_cheese"); if not it then return false end
+        return cfg.issue_no_target(intent, it)
+    end }
+end
+-- Heaven's Halberd, and Skypiercer through opts.item (one shared cooldown):
+-- the disarm on the threat's caster, when he is an enemy hero, alive, not
+-- spell or debuff immune, inside the item's live cast range (500 in the
+-- data, plus the defender's cast range bonus), and attacking with the
+-- defender inside his reach (Target.IsRightClicking). Otherwise no order.
+function ItemSaves.halberd(cfg, opts)
+    local item  = (opts and opts.item)  or "item_heavens_halberd"
+    local short = (opts and opts.short) or "halberd"
+    return { short = short, fire = function(intent, threat_caster)
+        local it = cfg.item(item); if not it then return false end
+        local me = cfg.self_npc and cfg.self_npc()
+        if not (me and threat_caster and Entity.IsEntity(threat_caster)
+                and Target.IsAlive(threat_caster) and Target.IsEnemyHero(threat_caster, me)) then
+            return false
+        end
+        local MS = Enum.ModifierState
+        if NPC.HasState and (NPC.HasState(threat_caster, MS.MODIFIER_STATE_MAGIC_IMMUNE)
+           or (MS.MODIFIER_STATE_DEBUFF_IMMUNE ~= nil
+               and NPC.HasState(threat_caster, MS.MODIFIER_STATE_DEBUFF_IMMUNE))) then
+            return false
+        end
+        local okr, r = pcall(Ability.GetCastRange, it)
+        local range = (okr and type(r) == "number" and r > 0) and r or 500
+        local okb, b = pcall(NPC.GetCastRangeBonus, me)
+        if okb and type(b) == "number" then range = range + b end
+        if cfg.dist_to(threat_caster) > range then return false end
+        if not Target.IsRightClicking(threat_caster, me) then return false end
+        return cfg.issue_target(intent, it, threat_caster)
+    end }
+end
+
 -- Factory: assemble the full item map. Builders append to this list as later
 -- groups are added; keep it the single source of the roster.
 local BUILDERS = {
@@ -317,6 +393,14 @@ local BUILDERS = {
     item_arcane_blink        = function(cfg) return ItemSaves.blink(cfg, { item = "item_arcane_blink",       short = "arcaneblink" }) end,
     item_overwhelming_blink  = function(cfg) return ItemSaves.blink(cfg, { item = "item_overwhelming_blink", short = "overwhelmingblink" }) end,
     item_diffusal_blade      = ItemSaves.diffusal_blade,
+    -- Bex v0.3.1 (ledger L-011)
+    item_caduceus            = ItemSaves.caduceus,
+    item_magic_wand          = ItemSaves.magic_wand,
+    item_magic_stick         = function(cfg) return ItemSaves.magic_wand(cfg, { item = "item_magic_stick", short = "stick" }) end,
+    item_faerie_fire         = ItemSaves.faerie_fire,
+    item_cheese              = ItemSaves.cheese,
+    item_heavens_halberd     = ItemSaves.halberd,
+    item_skypiercer          = function(cfg) return ItemSaves.halberd(cfg, { item = "item_skypiercer", short = "skypiercer" }) end,
 }
 function ItemSaves.build(cfg)
     local map = {}

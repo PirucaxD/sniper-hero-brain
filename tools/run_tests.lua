@@ -24,7 +24,7 @@ NPC.HasModifier      = function() return false end
 NPC.HasState         = function() return false end
 NPC.GetItem          = function() return nil end
 NPC.GetMana          = function() return 100 end
-NPC.GetStatesDuration= function() return 0 end
+NPC.GetStatesDuration= function(_, states) local r = {} for s in pairs(states) do r[s] = 0 end return r end  -- docs: keyed set in, keyed table out
 NPC.IsRunning        = function() return false end
 NPC.IsAttacking      = function() return false end
 NPC.GetAttackRange   = function() return 550 end
@@ -266,6 +266,25 @@ describe("lib/timing - EscapeReadiness", function()
     it("returns 0 for entity without items", function()
         local r = Timing.EscapeReadiness({ idx = 1 }, 2.0)
         assert_eq(r, 0)
+    end)
+end)
+
+describe("lib/timing - WillBeInvulnIn reads GetStatesDuration as a keyed set (API docs 2026-11-06)", function()
+    it("each requested state is read; an all-absent (sparse) result is not state_active", function()
+        local saved, MSx = NPC.GetStatesDuration, Enum.ModifierState
+        local function hit_with(active)   -- sparse result: only `active`, and only if it was requested
+            NPC.GetStatesDuration = function(_, states) return { [active] = states[active] and 2.0 or nil } end
+            local ok, hit, why = pcall(Timing.WillBeInvulnIn, { idx = 1 }, 1.0)
+            NPC.GetStatesDuration = saved
+            assert_true(ok, "WillBeInvulnIn raised: " .. tostring(hit))
+            return hit, why
+        end
+        for _, st in ipairs({ MSx.MODIFIER_STATE_INVULNERABLE, MSx.MODIFIER_STATE_OUT_OF_GAME,
+                              MSx.MODIFIER_STATE_MAGIC_IMMUNE }) do
+            local hit, why = hit_with(st)
+            assert_true(hit, tostring(st) .. " must be read"); assert_eq(why, "state_active")
+        end
+        assert_false(hit_with("NONE"), "no active state must not read as state_active")
     end)
 end)
 
@@ -2722,6 +2741,96 @@ describe("lib/escape - NearestEnemyEdge (commit risk v2, group D)", function()
     end)
 end)
 
+describe("lib/escape - age_cap in NearbyEnemiesIncludingFog and PossibleGankers (hero fixes H1)", function()
+    local Escape = require("lib.escape")
+    -- Vector stub with Distance2D (the file's base Vector stub lacks it). Both kernels call
+    -- pos:Distance2D(h.pos), so only the query point needs the method.
+    local function Vec(x, y)
+        return { x = x, y = y, z = 0,
+                 Distance2D = function(self, o)
+                     local dx, dy = self.x - o.x, self.y - o.y
+                     return math.sqrt(dx * dx + dy * dy)
+                 end }
+    end
+    local ME, O = {}, Vec(0, 0)
+    -- A fogged row as FogSnapshot builds it: probable_radius = age * 700 (lib/escape.lua:908).
+    local function ghost(tag, x, age)
+        return { entity = tag, pos = Vec(x, 0), age = age, probable_radius = age * 700, visible = false }
+    end
+    local function snap(heroes) return { t = 0, heroes = heroes } end
+    local function row(list, tag)
+        for i = 1, #list do if list[i].entity == tag then return list[i] end end
+    end
+    local function near(a, b) return math.abs(a - b) < 1e-6 end
+    -- Literal expectations only: { age_cap = nil } builds the same table as no field at all,
+    -- so comparing a capped call against a second call could never fail.
+    local S1 = snap({ ghost("stale", 3000, 10), ghost("fresh", 2500, 2), ghost("lurker", 1000, 10) })
+    local S3 = snap({ ghost("far", 5000, 10), ghost("mid", 2500, 3),
+                      ghost("lurker", 500, 10), ghost("edge", 4000, 5) })
+
+    it("H1-1 PossibleGankers: the stale ghost leaves, the fresh ghost and the near lurker stay", function()
+        local un = Escape.PossibleGankers(ME, O, 2, { max_ms = 700, snapshot = S1 })
+        assert_eq(un.summary.count, 3, "uncapped count")
+        assert_eq(row(un.gankers, "stale").eta_seconds, 0, "uncapped stale eta")
+        assert_eq(row(un.gankers, "lurker").eta_seconds, 0, "uncapped lurker eta")
+        local cap = Escape.PossibleGankers(ME, O, 2, { max_ms = 700, snapshot = S1, age_cap = 5 })
+        assert_eq(cap.summary.count, 2, "capped count")
+        assert_eq(row(cap.gankers, "stale"), nil, "capped stale ghost must leave (3000/700 = 4.29s > 2s)")
+        assert_true(near(row(cap.gankers, "fresh").eta_seconds, 2500 / 700 - 2), "capped fresh eta 1.57s")
+        assert_true(near(row(cap.gankers, "lurker").eta_seconds, 1000 / 700),
+            "capped lurker eta 1.43s (the drop rule would lose this enemy)")
+        assert_eq(row(cap.gankers, "lurker").age, 10, "output keeps the raw age")
+    end)
+
+    it("H1-2 PossibleGankers: age == cap keeps its disc; a visible row ignores its age field", function()
+        local vis = { entity = "vis", pos = Vec(1000, 0), age = 40, probable_radius = 0, visible = true }
+        local s = snap({ ghost("edge", 4000, 5), vis })
+        local cap = Escape.PossibleGankers(ME, O, 2, { max_ms = 700, snapshot = s, age_cap = 5 })
+        assert_eq(cap.summary.count, 2, "capped count")
+        assert_true(near(row(cap.gankers, "edge").eta_seconds, 4000 / 700 - 5),
+            "age == cap keeps the disc (0.71s); a >= test would give 5.71s and drop it")
+        assert_true(near(row(cap.gankers, "vis").eta_seconds, 1000 / 700), "visible row, capped call: 1.43s")
+        local un = Escape.PossibleGankers(ME, O, 2, { max_ms = 700, snapshot = s })
+        assert_true(near(row(un.gankers, "vis").eta_seconds, 1000 / 700), "visible row, uncapped call: 1.43s")
+    end)
+
+    it("H1-3 NearbyEnemiesIncludingFog: the far stale ghost leaves, age == cap stays, raw fields kept", function()
+        local v0, f0 = Escape.NearbyEnemiesIncludingFog(ME, O, 800, { snapshot = S3 })
+        assert_eq(v0, 0, "uncapped visible count")
+        assert_eq(f0, 4, "uncapped fog count")
+        local v1, f1, list = Escape.NearbyEnemiesIncludingFog(ME, O, 800, { snapshot = S3, age_cap = 5 })
+        assert_eq(v1, 0, "capped visible count")
+        assert_eq(f1, 3, "capped fog count")
+        assert_eq(row(list, "far"), nil, "aged 10 at 5000u: 5000 > 0 + 800")
+        assert_true(row(list, "mid") ~= nil, "aged 3 at 2500u: 2500 <= 2100 + 800")
+        assert_true(row(list, "edge") ~= nil, "aged 5 == cap at 4000u: 4000 <= 3500 + 800; >= would drop it")
+        local lurker = row(list, "lurker")
+        assert_eq(lurker.age, 10, "capped output keeps the raw age")
+        assert_eq(lurker.probable_radius, 7000, "capped output keeps the raw probable_radius")
+    end)
+
+    it("H1-4 pass-through: AdvanceRiskScore and GankImminent forward the cap", function()
+        assert_eq(Escape.AdvanceRiskScore(ME, O, { snapshot = S3 }), 60, "uncapped: 4 ghosts x 15")
+        assert_eq(Escape.AdvanceRiskScore(ME, O, { snapshot = S3, age_cap = 5 }), 45,
+            "capped: the 5000u ghost loses its +15")
+        local imm0, list0 = Escape.GankImminent(ME, O, 2, nil, { max_ms = 700, snapshot = S1 })
+        assert_true(imm0, "uncapped imminent")
+        assert_eq(#list0, 3, "uncapped list size")
+        assert_true(row(list0, "stale") ~= nil, "uncapped list holds the stale ghost")
+        local imm1, list1 = Escape.GankImminent(ME, O, 2, nil, { max_ms = 700, snapshot = S1, age_cap = 5 })
+        assert_true(imm1, "capped imminent: fresh + lurker still make 2")
+        assert_eq(#list1, 2, "capped list size")
+        assert_eq(row(list1, "stale"), nil, "capped list drops the stale ghost")
+    end)
+
+    it("H1-5 MissingFromMap ignores age_cap: long-missing enemies stay listed", function()
+        local m = Escape.MissingFromMap(ME, nil, { snapshot = S1, age_cap = 5 })
+        assert_eq(#m, 2, "both age-10 rows listed (the age-2 row is under the 5s threshold)")
+        assert_eq(m[1].age, 10, "first row age")
+        assert_eq(m[2].age, 10, "second row age")
+    end)
+end)
+
 local HV = require("lib.hero_value")
 
 describe("lib/hero_value -- FarmPriority", function()
@@ -3863,16 +3972,20 @@ describe("lib/escape.Vision -- shared last-seen tracker (v0.1.354; absorbed at v
         assert_true(Vision.Age(CREEP) == nil, "a creep must never be tracked")
     end)
 
-    it("the handler follows Entity.IsDormant, NOT the undocumented type enum", function()
-        -- OnSetDormant's `type` is an Enum.DormancyType the docs describe only as "the type
-        -- of change"; nothing states which value means entering dormancy. A nonsense type
-        -- must still stamp when IsDormant says dormant.
-        local d = { [HERO] = true }
+    it("the dtype is the gate now: an unknown value is recorded but never trusted", function()
+        -- v0.1.410 flip: the dtype IS the trusted gate (g401: 73 windows, zero
+        -- contradictions). The handler-time Entity.IsDormant read stamps NOTHING any more -
+        -- g401 proved it reads false inside the callback - so an unknown dtype must not
+        -- stamp even when the probe read says dormant. The probe still records the value.
+        local U999 = { id = "unknown_dtype" }
+        local d = { [U999] = true }
         with_engine(d); at(50)
-        Vision.OnSetDormant_handler(HERO, 999)
+        Vision.OnSetDormant_handler(U999, 999)
         at(55)
-        local a = Vision.Age(HERO)
-        assert_true(a ~= nil and math.abs(a - 5.0) < 1e-6, "IsDormant decides, not type; got " .. tostring(a))
+        assert_true(Vision.Age(U999) == nil,
+            "an unknown dtype must never stamp; got " .. tostring(Vision.Age(U999)))
+        assert_true(Vision.Stats().types["999/true"] ~= nil,
+            "the probe must still record the 999/true key")
     end)
 
     it("Wire chains onto an existing handler and is idempotent per table", function()
@@ -3928,6 +4041,153 @@ describe("lib/escape.Vision -- shared last-seen tracker (v0.1.354; absorbed at v
     -- restore every global this block overrode, for the suites that follow
     NPC.IsHero, Entity.IsDormant = _vsav.ih, _vsav.dm
     GlobalVars.GetCurTime = _vsav.ct or function() return 0 end
+end)
+
+describe("lib/escape.Vision -- SHADOW tracker (v0.1.409 build 1, kept as self-check through the v0.1.410 build 2 flip, TINKER_FOG_TRACKER_DESIGN)", function()
+    local Vision = require("lib.escape").Vision
+    local function at(t) GlobalVars.GetCurTime = function() return t end end
+    local SH1, SH2, SH3, SH4, SHCREEP = { id = "sh1" }, { id = "sh2" }, { id = "sh3" }, { id = "sh4" }, { id = "shcreep" }
+    local _sav = { ih = NPC.IsHero, dm = Entity.IsDormant, ct = GlobalVars.GetCurTime }
+    local dormant = {}
+    local function with_engine()
+        NPC.IsHero = function(e) return e ~= SHCREEP end
+        Entity.IsDormant = function(e) return dormant[e] == true end
+    end
+
+    it("the REAL engine shape now stamps BOTH trackers (the v0.1.410 flip)", function()
+        -- g401 proved the callback fires BEFORE the engine applies the dormancy flag
+        -- (vtypes reads 0/false and 1/false, never nil), so IsDormant is false HERE.
+        -- Build 1 stamped only the shadow off the dtype; the flip rides the SAME gate for
+        -- the live table, so a fogged enemy finally gets a real live age. This is the pin
+        -- for the defect the whole arc existed to fix.
+        with_engine(); at(100)
+        Vision.OnSetDormant_handler(SH1, 1)
+        dormant[SH1] = true          -- the engine applies the flag AFTER the callback
+        at(107)
+        local a = Vision.Age(SH1)
+        assert_true(a ~= nil and math.abs(a - 7.0) < 1e-6, "live age expected 7.0, got " .. tostring(a))
+        local ash = Vision.AgeShadow(SH1)
+        assert_true(ash ~= nil and math.abs(ash - 7.0) < 1e-6, "shadow age expected 7.0, got " .. tostring(ash))
+    end)
+
+    it("dtype 0 (LEAVING dormancy) does not stamp the shadow", function()
+        with_engine(); at(100)
+        Vision.OnSetDormant_handler(SH2, 0)
+        dormant[SH2] = true
+        at(105)
+        assert_true(Vision.AgeShadow(SH2) == nil, "dtype 0 must not stamp")
+    end)
+
+    it("a stringable dtype stamps too (tostring compare), live and shadow alike", function()
+        with_engine(); at(200)
+        Vision.OnSetDormant_handler(SH3, "1")
+        dormant[SH3] = true
+        at(203)
+        local a = Vision.AgeShadow(SH3)
+        assert_true(a ~= nil and math.abs(a - 3.0) < 1e-6, "string dtype expected 3.0, got " .. tostring(a))
+        local al = Vision.Age(SH3)
+        assert_true(al ~= nil and math.abs(al - 3.0) < 1e-6,
+            "the flipped live gate must stamp on a string dtype too, got " .. tostring(al))
+    end)
+
+    it("AgeShadow is 0 for a hero visible NOW, even if stamped earlier", function()
+        with_engine(); at(300)
+        Vision.OnSetDormant_handler(SH4, 1)
+        dormant[SH4] = false         -- back in vision
+        at(310)
+        assert_eq(Vision.AgeShadow(SH4), 0)
+    end)
+
+    it("a creep is never shadow-tracked", function()
+        with_engine(); at(400)
+        Vision.OnSetDormant_handler(SHCREEP, 1)
+        dormant[SHCREEP] = true
+        assert_true(Vision.AgeShadow(SHCREEP) == nil, "creeps must never be tracked")
+    end)
+
+    it("Stats reports the shadow count", function()
+        local s = Vision.Stats()
+        assert_true(type(s.tracked_sh) == "number", "tracked_sh missing from Stats")
+        assert_true(s.tracked_sh >= 3, "SH1, SH3, SH4 were stamped above; got " .. tostring(s.tracked_sh))
+    end)
+
+    NPC.IsHero = _sav.ih; Entity.IsDormant = _sav.dm
+    GlobalVars.GetCurTime = _sav.ct or function() return 0 end
+end)
+
+describe("lib/escape.Vision -- shadow store migrates an OLD-shape store (FUTURE-FIELDS rule)", function()
+    -- A mid-session lib upgrade attaches to a store created by a PRE-v0.1.409 escape.lua,
+    -- which has no last_seen_sh. The attach-time default must add it, never crash.
+    local _sav = { ih = NPC.IsHero, dm = Entity.IsDormant, ct = GlobalVars.GetCurTime }
+    it("attach adds last_seen_sh to a store that lacks it", function()
+        local store = package.loaded["__LIB_VISION_STORE"]
+        assert_true(store ~= nil, "the store must exist after the requires above")
+        store.last_seen_sh = nil                    -- simulate the old shape
+        package.loaded["lib.escape"] = nil          -- force the chunk to re-run and re-attach
+        local V2 = require("lib.escape").Vision
+        assert_true(type(package.loaded["__LIB_VISION_STORE"].last_seen_sh) == "table",
+            "attach must default last_seen_sh")
+        local MH = { id = "mig" }
+        local dormant = {}
+        NPC.IsHero = function() return true end
+        Entity.IsDormant = function(e) return dormant[e] == true end
+        GlobalVars.GetCurTime = function() return 500 end
+        V2.OnSetDormant_handler(MH, 1)
+        dormant[MH] = true
+        GlobalVars.GetCurTime = function() return 504 end
+        local a = V2.AgeShadow(MH)
+        assert_true(a ~= nil and math.abs(a - 4.0) < 1e-6, "re-attached module must stamp; got " .. tostring(a))
+    end)
+    NPC.IsHero = _sav.ih; Entity.IsDormant = _sav.dm
+    GlobalVars.GetCurTime = _sav.ct or function() return 0 end
+end)
+
+describe("lib/escape.Vision.ShadowAges -- shadow-aged snapshot copy (v0.1.409 build 1)", function()
+    local Vision = require("lib.escape").Vision
+    local _sav = { ih = NPC.IsHero, dm = Entity.IsDormant, ct = GlobalVars.GetCurTime }
+    local dormant = {}
+    NPC.IsHero = function() return true end
+    Entity.IsDormant = function(e) return dormant[e] == true end
+    local function at(t) GlobalVars.GetCurTime = function() return t end end
+    local FA, FB = { id = "fa" }, { id = "fb" }
+
+    it("re-ages fogged rows from the shadow tracker; visible rows stay age 0; input untouched", function()
+        at(100); Vision.OnSetDormant_handler(FB, 1); dormant[FB] = true
+        at(104)
+        local snap = { t = 104, heroes = {
+            { entity = FA, pos = { x = 1, y = 2 }, age = 0, visible = true },
+            { entity = FB, pos = { x = 3, y = 4 }, age = 0, visible = false, probable_radius = 0 },
+        } }
+        local sh = Vision.ShadowAges(snap)
+        assert_eq(sh.t, 104)
+        assert_eq(sh.heroes[1].age, 0)
+        assert_true(math.abs(sh.heroes[2].age - 4.0) < 1e-6, "fogged row expected 4.0, got " .. tostring(sh.heroes[2].age))
+        assert_eq(sh.heroes[2].pos.x, 3)
+        assert_eq(snap.heroes[2].age, 0, "the INPUT snapshot must never be mutated")
+    end)
+
+    it("clamps a stale shadow age exactly like FogSnapshot clamps live ages (30s)", function()
+        at(100 + 200)   -- FB stamped at 100 above; 200s later
+        local snap = { t = 300, heroes = { { entity = FB, pos = { x = 0, y = 0 }, age = 0, visible = false } } }
+        local sh = Vision.ShadowAges(snap)
+        assert_eq(sh.heroes[1].age, 30)
+    end)
+
+    it("a never-stamped fogged hero reads age 0 (the nil safety valve, same as live)", function()
+        local NEVER = { id = "fnever" }
+        dormant[NEVER] = true
+        local snap = { t = 1, heroes = { { entity = NEVER, pos = { x = 0, y = 0 }, age = 0, visible = false } } }
+        assert_eq(Vision.ShadowAges(snap).heroes[1].age, 0)
+    end)
+
+    it("nil and hero-less snapshots pass through", function()
+        assert_true(Vision.ShadowAges(nil) == nil)
+        local empty = { t = 5 }
+        assert_true(Vision.ShadowAges(empty) == empty)
+    end)
+
+    NPC.IsHero = _sav.ih; Entity.IsDormant = _sav.dm
+    GlobalVars.GetCurTime = _sav.ct or function() return 0 end
 end)
 
 describe("lib/escape -- FogSnapshot consumes the Vision section (v0.1.354)", function()
@@ -5375,6 +5635,23 @@ describe("lib/map -- pure helpers", function()
         assert_true(Map._center_of_box({ min = { x = 0 } }) == nil)
     end)
 
+    it("Camps skips a camp whose GetCampBox is nil (documented | nil in the 2026-11-06 docs)", function()
+        local saved_camps, saved_camp = Camps, Camp
+        Camps = { GetAll = function() return { "boxless", "boxed" } end }   -- dropped camp FIRST: proves no hole
+        Camp  = { GetType = function() return 0 end,
+                  GetCampBox = function(c)
+                      if c == "boxed" then return { min = { x = 0, y = 0 }, max = { x = 100, y = 200 } } end
+                  end }
+        local ok, out = pcall(Map.Camps)
+        Camps, Camp = saved_camps, saved_camp
+        assert_true(ok, "Map.Camps raised: " .. tostring(out))
+        assert_eq(#out, 1, "the box-less camp must be skipped")
+        assert_eq(out[1].camp, "boxed")
+        assert_eq(out[1].center.x, 50)
+        assert_eq(out[1].center.y, 100)
+        assert_true(out[1].box ~= nil, "a descriptor's box is never nil")
+    end)
+
     it("_in_box_xy: inside returns true", function()
         local box = { min = { x = 0, y = 0 }, max = { x = 100, y = 100 } }
         assert_true(Map._in_box_xy({ x = 50, y = 50 }, box))
@@ -6038,6 +6315,3892 @@ describe("lib/position_data -- observed lane", function()
         local slots, kept = Pos.LaneSlots("bot", 3), {}
         for _, v in ipairs({ 5 }) do if slots[v] then kept[#kept + 1] = v end end
         assert_eq(#kept, 0, "empty residual, caller must treat as undetermined")
+    end)
+end)
+
+----------------------------------------------------------------------------
+-- v0.3.0 of the Bex brain, plan phase 1 (research/IMPLEMENTATION_PLAN.md):
+-- the data libs on patch 7.42a and the eight lib findings (ledger L-004 to
+-- L-006). Each test names the ledger entry it guards.
+----------------------------------------------------------------------------
+describe("patch 7.42a data libs (ledger L-004)", function()
+    local ID = require("lib.item_data")
+    local AD = require("lib.ability_data")
+    local HD = require("lib.hero_data")
+    local okU, UD = pcall(require, "lib.unit_data")   -- new in 7.42a: a missing file fails one test, not the run
+    it("item_data knows Caduceus, a 7.42 item", function()
+        assert_true(ID.Get("item_caduceus") ~= nil, "no item_caduceus")
+    end)
+    it("Caduceus has Force Staff's save geometry: self_push 600, shared cooldown", function()
+        local g = ID.SaveGeometry("item_caduceus")
+        assert_true(g ~= nil, "no SAVE_GEOMETRY row")
+        assert_eq(g.self_push, 600, "self_push")
+        assert_eq(g.enemy_push, 600, "enemy_push")
+        assert_eq(g.shared_cd, "force", "shared_cd")
+    end)
+    it("Pipe and Satanic cooldowns follow 7.42a (50 and 40)", function()
+        assert_eq(ID.SaveGeometry("item_pipe").cooldown, 50, "pipe")
+        assert_eq(ID.SaveGeometry("item_satanic").cooldown, 40, "satanic")
+    end)
+    it("Engorge's cooldown is 30 (patch_overrides.json)", function()
+        assert_eq(AD.Get("bex_engorge").cooldown, 30, "bex_engorge cooldown")
+    end)
+    it("hero_data knows Bex & Bogg", function()
+        assert_true(HD.Get("npc_dota_hero_bex") ~= nil, "no npc_dota_hero_bex")
+    end)
+    it("unit_data exists and knows the Tendril", function()
+        assert_true(okU, "lib/unit_data.lua missing")
+        assert_true(UD.Get("npc_dota_bex_tendril") ~= nil, "no npc_dota_bex_tendril")
+    end)
+end)
+
+describe("lib findings D4, D5, T4 (ledger L-005, L-006)", function()
+    local TD = require("lib.threat_data")
+    it("nevermore_requiem maps to the same threat as the legacy key", function()
+        assert_eq(TD.ABILITY_TO_THREAT.nevermore_requiem, TD.ABILITY_TO_THREAT.nevermore_requiem_of_souls)
+        assert_eq(TD.ABILITY_TO_THREAT.nevermore_requiem, "modifier_nevermore_requiem")
+    end)
+    it("faceless_void_time_lock maps to the same threat as the legacy key", function()
+        assert_eq(TD.ABILITY_TO_THREAT.faceless_void_time_lock, TD.ABILITY_TO_THREAT.faceless_void_timelock)
+    end)
+    it("Mana Void and Lucent Beam stay anim-path only (nil), as before", function()
+        assert_eq(TD.ABILITY_TO_THREAT.antimage_mana_void, nil)
+        assert_eq(TD.ABILITY_TO_THREAT.luna_lucent_beam, nil)
+    end)
+    it("Earth Splitter's arrival entry names Elder Titan's spell", function()
+        assert_eq(TD.THREAT_ARRIVAL_TIMING.modifier_earthshaker_earthsplitter.kv_ability, "elder_titan_earth_splitter")
+    end)
+    it("anim_maps: Juggernaut's fourth cast is Omnislash, Shadow Fiend's Requiem uses the game's name", function()
+        local maps = {}
+        local fake = { RegisterMap = function(u, m) maps[u] = m end,
+                       RegisterParticle = function() end, RegisterParticlePattern = function() end }
+        local AM = require("lib.anim_maps")
+        AM.RegisterAll(fake)
+        assert_eq(maps.npc_dota_hero_juggernaut[AM.AB[4]].ability, "juggernaut_omni_slash")
+        assert_eq(maps.npc_dota_hero_nevermore[AM.AB[4]].ability, "nevermore_requiem")
+    end)
+end)
+
+
+describe("lib/armed - the scheduler for threats that land later (ledger L-008)", function()
+    local Armed = require("lib.armed")
+    -- A fake clock, a hero and a caster. Engine calls the lib makes are
+    -- replaced for this block and put back at its end.
+    local saved = {
+        HasModifier = NPC.HasModifier, GetAbility = NPC.GetAbility, IsStunned = NPC.IsStunned,
+        HasState = NPC.HasState, GetModifier = NPC.GetModifier, FindRotationAngle = NPC.FindRotationAngle,
+        IsInAbilityPhase = Ability.IsInAbilityPhase,
+    }
+    local T = 100
+    local ME = { idx = 1, pos = { x = 0, y = 0 }, mods = {} }
+    local function mk_caster(x) return { idx = 7, pos = { x = x, y = 0 }, mods = {}, abilities = {}, alive = true } end
+    NPC.HasModifier = function(e, n) return e and e.mods and e.mods[n] ~= nil or false end
+    NPC.GetModifier = function(e, n) return e and e.mods and e.mods[n] end
+    NPC.GetAbility = function(e, n) return e and e.abilities and e.abilities[n] end
+    NPC.IsStunned = function(e) return e and e.stunned == true end
+    NPC.HasState = function(e, st) return e and e.states and e.states[st] == true or false end
+    NPC.FindRotationAngle = function(e) return e and e.angle or 0 end
+    Ability.IsInAbilityPhase = function(a) return a.phase == true end
+    local function sched(over)
+        local log, fired = {}, {}
+        local cfg = {
+            rows = {}, now = function() return T end, me = function() return ME end,
+            tlog = function(lv, ev, kv) log[#log + 1] = { lv = lv, ev = ev, kv = kv } end,
+            head_save = function() return "item_glimmer_cape" end,
+            lead_of = function() return 0.4 end,
+            fire = function(row, t_imp) fired[#fired + 1] = { row = row, t_imp = t_imp }; return true end,
+            alive = function(u) return u ~= nil and u.alive ~= false end,
+        }
+        for k, v in pairs(over or {}) do cfg[k] = v end
+        return Armed.New(cfg), cfg, log, fired
+    end
+    local function ends(log)
+        local out = {}
+        for i = 1, #log do if log[i].ev:sub(-4) == "_end" then out[#out + 1] = log[i].kv.why end end
+        return table.concat(out, ",")
+    end
+    it("the same key armed twice keeps the first row; cfg.rows stays the same table", function()
+        local s, cfg = sched()
+        local rows = cfg.rows
+        local r1 = { caster = mk_caster(800), mod = "m", ability = "a", cp = 1.0 }
+        assert_true(s:Arm("m:7", r1), "first arm")
+        assert_false(s:Arm("m:7", { caster = r1.caster, mod = "m", cp = 5 }), "second arm refused")
+        assert_true(rawequal(s:Get("m:7"), r1), "first row kept")
+        assert_eq(r1.kind, "cast_point", "default kind")
+        assert_eq(r1.arm_t, 100, "arm_t from now()")
+        s:Tick()
+        assert_true(rawequal(cfg.rows, rows) and rawequal(s.rows, rows), "same table")
+        assert_eq(s:Count(), 1, "count")
+    end)
+    it("a cast-point row counts down and fires at the lead time", function()
+        T = 100
+        local s, _, log, fired = sched()
+        s:Arm("m:7", { caster = mk_caster(800), mod = "m", ability = "a", cp = 1.0 })
+        T = 100.5; s:Tick()
+        assert_eq(#fired, 0, "t_imp 0.5 > lead 0.4: waits")
+        T = 100.65; s:Tick()
+        assert_eq(#fired, 1, "fires at t_imp 0.35")
+        assert_true(math.abs(fired[1].t_imp - 0.35) < 1e-6, "t_imp passed to fire")
+        assert_eq(s:Count(), 0, "row dropped")
+        assert_eq(ends(log), "fired")
+        assert_eq(log[1].ev, "cast_point_threat_fire", "fire line")
+        assert_eq(log[1].kv.t_imp, "0.35")
+    end)
+    it("flight time is added when the projectile speed is known", function()
+        T = 100
+        local s, _, _, fired = sched()
+        s:Arm("m:7", { caster = mk_caster(1000), mod = "m", ability = "a", cp = 1.0, speed = 2000 })
+        T = 100.6; s:Tick()
+        assert_eq(#fired, 0, "0.4 + 0.5 flight = 0.9: waits")
+        T = 101.11; s:Tick()
+        assert_eq(#fired, 1, "-0.11 + 0.5 = 0.39: fires")
+    end)
+    it("a stun before the cast point ends drops the row as cast_broken", function()
+        T = 100
+        local s, _, log, fired = sched()
+        local c = mk_caster(800)
+        s:Arm("m:7", { caster = c, mod = "m", ability = "a", cp = 1.0 })
+        T = 100.2; c.stunned = true; s:Tick()
+        assert_eq(#fired, 0); assert_eq(s:Count(), 0); assert_eq(ends(log), "cast_broken")
+    end)
+    it("a hex before the cast point ends drops it too", function()
+        T = 100
+        local s, _, log = sched()
+        local c = mk_caster(800)
+        c.states = { [Enum.ModifierState.MODIFIER_STATE_HEXED] = true }
+        s:Arm("m:7", { caster = c, mod = "m", ability = "a", cp = 1.0 })
+        T = 100.2; s:Tick()
+        assert_eq(ends(log), "cast_broken")
+    end)
+    it("a mark that disappears during the cast point drops it as cast_cancelled", function()
+        T = 100
+        local s, _, log, fired = sched()
+        ME.mods = { m = {} }
+        s:Arm("m:7", { caster = mk_caster(800), mod = "m", ability = "a", cp = 1.0 })
+        T = 100.1; s:Tick()
+        assert_eq(s:Count(), 1, "mark seen, still armed")
+        ME.mods = {}
+        T = 100.2; s:Tick()
+        assert_eq(#fired, 0); assert_eq(ends(log), "cast_cancelled")
+    end)
+    it("an ability phase that ends early drops it as cast_cancelled", function()
+        T = 100
+        local s, _, log = sched()
+        local c = mk_caster(800)
+        c.abilities.a = { phase = false }
+        s:Arm("m:7", { caster = c, mod = "m", ability = "a", cp = 1.0 })
+        T = 100.2; s:Tick()
+        assert_eq(ends(log), "cast_cancelled")
+    end)
+    it("a caster beyond max_dist drops it as out_of_range", function()
+        T = 100
+        local s, _, log = sched()
+        s:Arm("m:7", { caster = mk_caster(3000), mod = "m", ability = "a", cp = 1.0, max_dist = 2500 })
+        T = 100.1; s:Tick()
+        assert_eq(ends(log), "out_of_range")
+    end)
+    it("a hit whose time ran out with no ready save is dropped as landed", function()
+        T = 100
+        local s, _, log, fired = sched({ head_save = function() return nil end })
+        s:Arm("m:7", { caster = mk_caster(800), mod = "m", ability = "a", cp = 0.5 })
+        T = 100.3; s:Tick()
+        assert_eq(s:Count(), 1)
+        T = 100.6; s:Tick()
+        assert_eq(#fired, 0); assert_eq(ends(log), "landed")
+    end)
+    it("a dead caster drops it as caster_gone", function()
+        T = 100
+        local s, _, log = sched()
+        local c = mk_caster(800)
+        s:Arm("m:7", { caster = c, mod = "m", ability = "a", cp = 1.0 })
+        c.alive = false
+        T = 100.1; s:Tick()
+        assert_eq(ends(log), "caster_gone")
+    end)
+    it("a fire that finds no save keeps the row, retries after the gap, gives up after 4 s", function()
+        T = 100
+        local tries = 0
+        local s, _, log = sched({ fire = function() tries = tries + 1; return false end })
+        -- a far charge-like row: t_imp stays under the lead by an injected kind
+        s.kinds.fixed = function() return 0.3 end
+        s:Arm("x:7", { kind = "fixed", caster = mk_caster(800), mod = "x" })
+        T = 100.00; s:Tick(); assert_eq(tries, 1, "first attempt")
+        T = 100.05; s:Tick(); assert_eq(tries, 1, "inside the 0.1 s gap: waits")
+        T = 100.11; s:Tick(); assert_eq(tries, 2, "after the gap: tries again")
+        T = 104.00; s:Tick(); assert_eq(tries, 3, "still inside 4 s")
+        assert_eq(s:Count(), 1, "kept")
+        T = 104.20; s:Tick()
+        assert_eq(tries, 3, "no attempt after 4 s"); assert_eq(s:Count(), 0)
+        assert_eq(ends(log), "gave_up")
+    end)
+    it("retry_gap 0 tries on every tick (what Bex.lua v0.2.10 did)", function()
+        T = 100
+        local tries = 0
+        local s = sched({ retry_gap = 0, fire = function() tries = tries + 1; return false end })
+        s.kinds.fixed = function() return 0.3 end
+        s:Arm("x:7", { kind = "fixed", caster = mk_caster(800), mod = "x" })
+        for i = 1, 4 do T = 100 + i * 0.05; s:Tick() end
+        assert_eq(tries, 4)
+    end)
+    it("Disarm and DisarmWhere log the reason", function()
+        T = 100
+        local s, _, log = sched()
+        s:Arm("a:1", { caster = mk_caster(800), mod = "a", cp = 1 })
+        s:Arm("b:1", { caster = mk_caster(800), mod = "b", cp = 1 })
+        assert_true(s:Disarm("a:1", "test"))
+        assert_false(s:Disarm("a:1", "test"), "already gone")
+        assert_eq(s:DisarmWhere(function(r) return r.mod == "b" end, "pred"), 1)
+        assert_eq(ends(log), "test,pred")
+    end)
+    -- arrival rows, with an injected ThreatData
+    local function fake_td(t_imp, cast_point, kind)
+        local entry = { kind = kind or "homing_charge", cast_point = cast_point or 0, kv_ability = "abil" }
+        local calls = {}
+        return {
+            THREAT_ARRIVAL_TIMING = { travel = entry },
+            ComputeArrivalTime = function(mod, c, me, h, kv, opts)
+                calls[#calls + 1] = { mod = mod, h = h, elapsed = opts and opts.elapsed_s }
+                local v = type(t_imp) == "function" and t_imp() or t_imp
+                return v + (cast_point or 0), nil, entry, 900
+            end,
+        }, calls
+    end
+    it("an arrival row uses the injected landing time and fires at the lead", function()
+        T = 100
+        local left = 3.0
+        local TD, calls = fake_td(function() return left end)
+        local s, _, log, fired = sched({ TD = TD })
+        local c = mk_caster(4000)
+        assert_true(s:Arm("travel:7", { kind = "arrival", caster = c, mod = "threat", travel_mod = "travel", ability = "abil" }))
+        T = 100.1; s:Tick()
+        assert_eq(#fired, 0, "3 s away: no save yet")
+        assert_eq(calls[1].mod, "travel", "landing time asked for the travel mark")
+        left = 0.38; T = 102.8; s:Tick()
+        assert_eq(#fired, 1, "fires at its lead")
+        assert_eq(log[#log - 1].ev, "arrival_threat_fire")
+        assert_eq(ends(log), "fired")
+    end)
+    it("an arrival whose caster carried the travel mark and lost it ends", function()
+        T = 100
+        local TD = fake_td(2.0)
+        local s, _, log = sched({ TD = TD })
+        local c = mk_caster(2000)
+        c.mods.travel = { name = "travel" }
+        s:Arm("travel:7", { kind = "arrival", caster = c, mod = "threat", travel_mod = "travel" })
+        T = 100.1; s:Tick(); assert_eq(s:Count(), 1)
+        c.mods.travel = nil
+        T = 100.2; s:Tick(); assert_eq(ends(log), "ended")
+    end)
+    it("the travel mark never seen: the row lives on (names not seen in game)", function()
+        T = 100
+        local s = sched({ TD = fake_td(2.0) })
+        s:Arm("travel:7", { kind = "arrival", caster = mk_caster(2000), mod = "threat", travel_mod = "travel" })
+        T = 100.5; s:Tick(); assert_eq(s:Count(), 1)
+    end)
+    it("a leap times out, faces away (not_aimed) or goes away (moving_away)", function()
+        T = 100
+        local s, _, log = sched({ TD = fake_td(1.0, 0, "leap") })
+        local c = mk_caster(900)
+        s:Arm("travel:7", { kind = "arrival", caster = c, mod = "threat", travel_mod = "travel", timeout = 1.5 })
+        T = 101.6; s:Tick(); assert_eq(ends(log), "timeout")
+        T = 100
+        local s2, _, log2 = sched({ TD = fake_td(1.0, 0, "leap") })
+        local c2 = mk_caster(900); c2.angle = math.rad(45)
+        s2:Arm("travel:7", { kind = "arrival", caster = c2, mod = "threat", travel_mod = "travel", timeout = 1.5 })
+        T = 100.05; s2:Tick(); assert_eq(ends(log2), "not_aimed")
+        T = 100
+        local s3, _, log3 = sched({ TD = fake_td(1.0, 0, "leap") })
+        local c3 = mk_caster(900)
+        s3:Arm("travel:7", { kind = "arrival", caster = c3, mod = "threat", travel_mod = "travel", timeout = 1.5 })
+        T = 100.05; s3:Tick()
+        T = 100.15; c3.pos = { x = 1000, y = 0 }; s3:Tick()
+        assert_eq(s3:Count(), 1, "0.1 s of data only")
+        T = 100.26; c3.pos = { x = 1100, y = 0 }; s3:Tick()
+        assert_eq(ends(log3), "moving_away")
+    end)
+    it("her own steps away do not count as his moving away", function()
+        T = 100
+        local s = sched({ TD = fake_td(1.0, 0, "leap") })
+        local c = mk_caster(900)
+        ME.pos = { x = 0, y = 0 }
+        s:Arm("travel:7", { kind = "arrival", caster = c, mod = "threat", travel_mod = "travel", timeout = 1.5 })
+        for i = 1, 6 do T = 100 + i * 0.05; ME.pos = { x = -15 * i, y = 0 }; s:Tick() end
+        ME.pos = { x = 0, y = 0 }
+        assert_eq(s:Count(), 1, "he stood still in his cast point; she walked 90 away")
+    end)
+    it("the cast point is counted once: only what is left of it", function()
+        T = 100
+        local TD = fake_td(0.5, 0.3, "leap")    -- ComputeArrivalTime adds 0.3 every call
+        local s, _, log = sched({ TD = TD, head_save = function() return "x" end, lead_of = function() return 0.0001 end })
+        s:Arm("travel:7", { kind = "arrival", caster = mk_caster(600), mod = "threat", travel_mod = "travel", cp = 0.3, timeout = 1.5 })
+        T = 100.1; s:Tick()
+        assert_true(math.abs(s:Get("travel:7").t_imp - 0.7) < 1e-6, "0.5 travel + 0.2 cast point left: " .. tostring(s:Get("travel:7").t_imp))
+        T = 100.4; s:Tick()
+        assert_true(math.abs(s:Get("travel:7").t_imp - 0.5) < 1e-6, "cast point over: travel only")
+    end)
+    it("an approach that reached her (within CONTACT_R) has landed", function()
+        T = 100
+        local s, _, log, fired = sched({ TD = fake_td(0.1) })
+        local c = mk_caster(400)
+        s:Arm("travel:7", { kind = "arrival", caster = c, mod = "threat", travel_mod = "travel" })
+        T = 100.05; c.pos = { x = 120, y = 0 }; s:Tick()
+        assert_eq(#fired, 0); assert_eq(ends(log), "landed")
+    end)
+    it("ArrivalIndex finds the six approaches, Kez by his ability", function()
+        local TD = require("lib.threat_data")
+        local ix = Armed.ArrivalIndex(TD)
+        local n = 0
+        for _ in pairs(ix.by_key) do n = n + 1 end
+        assert_eq(n, 6, "six approach entries")
+        assert_eq(ix.by_ability.kez_grappling_claw, "modifier_kez_grappling_claw_movement")
+        assert_eq(ix.by_ability.spirit_breaker_charge_of_darkness, "modifier_spirit_breaker_charge_of_darkness")
+        assert_eq(ix.by_ability.huskar_life_break, "modifier_huskar_life_break_charge")
+        assert_eq(ix.by_key.modifier_phantom_assassin_phantom_strike_target, nil, "an instant jump is not an approach")
+    end)
+    NPC.HasModifier, NPC.GetAbility, NPC.IsStunned = saved.HasModifier, saved.GetAbility, saved.IsStunned
+    NPC.HasState, NPC.GetModifier, NPC.FindRotationAngle = saved.HasState, saved.GetModifier, saved.FindRotationAngle
+    Ability.IsInAbilityPhase = saved.IsInAbilityPhase
+    ME.mods = {}
+end)
+
+
+describe("lib/threat_data - VICTIM_SIDE_ALIASES (ledger L-009)", function()
+    local TD = require("lib.threat_data")
+    it("every victim-side alias is an alias whose canonical threat is catalogued", function()
+        local n = 0
+        for name in pairs(TD.VICTIM_SIDE_ALIASES) do
+            n = n + 1
+            local canon = TD.CANONICAL_MOD_ALIASES[name]
+            assert_true(canon ~= nil, name .. " is not an alias")
+            assert_true(TD.THREATS_ON_SELF[canon] ~= nil, name .. ": canonical " .. tostring(canon) .. " has no THREATS_ON_SELF row")
+        end
+        assert_eq(n, 8, "eight victim-side aliases")
+    end)
+    it("the carried ally, the duel's winner and Kez in flight are not victim side", function()
+        assert_eq(TD.VICTIM_SIDE_ALIASES.modifier_tusk_snowball_movement_friendly, nil)
+        assert_eq(TD.VICTIM_SIDE_ALIASES.modifier_legion_commander_duel_damage_boost, nil)
+        assert_eq(TD.VICTIM_SIDE_ALIASES.modifier_kez_grappling_claw_movement, nil)
+    end)
+    it("the three Charge marks, Static Storm and the two landed stuns are", function()
+        for _, n in ipairs({ "modifier_spirit_breaker_charge_of_darkness_vision",
+            "modifier_spirit_breaker_charge_of_darkness_target", "modifier_spirit_breaker_charge_of_darkness_debuff",
+            "modifier_disruptor_static_storm", "modifier_sandking_impale", "modifier_jakiro_ice_path_stun" }) do
+            assert_true(TD.VICTIM_SIDE_ALIASES[n] == true, n)
+        end
+    end)
+end)
+
+
+describe("lib/projectiles - projectiles in flight, by handle (ledger L-010)", function()
+    local P = require("lib.projectiles")
+    local T = 50
+    it("Wire keeps the hero's callback first, then records the projectile", function()
+        local seen, order = {}, {}
+        P.Init { now = function() return T end, probe = function(ev, rec) seen[#seen + 1] = ev .. ":" .. rec.kind end }
+        local cbs = { OnLinearProjectileCreate = function() order[#order + 1] = "hero" end }
+        P.Wire(cbs)
+        cbs.OnLinearProjectileCreate({ handle = 11, name = "hook", origin = { x = 0, y = 0 }, velocity = { x = 1, y = 0 } })
+        order[#order + 1] = (P.Get(11) ~= nil) and "lib" or "none"
+        assert_eq(table.concat(order, ","), "hero,lib")
+        assert_eq(P.Get(11).kind, "line"); assert_eq(P.Get(11).t0, 50)
+        cbs.OnLinearProjectileDestroy({ handle = 11 })
+        assert_eq(P.Get(11), nil, "gone after destroy")
+        assert_eq(table.concat(seen, ","), "create:line,destroy:line")
+    end)
+    it("a target projectile with no source, target or ability is kept and ends", function()
+        local seen = {}
+        P.Init { now = function() return T end, probe = function(ev, rec) seen[#seen + 1] = ev end }
+        P.OnProjectile({ handle = 5, moveSpeed = 900, dodgeable = true, isAttack = false })
+        assert_eq(P.Count(), 1)
+        assert_eq(P.Get(5).speed, 900)
+        P.OnTargetProjectileDestroy({ handle = 5 })
+        assert_eq(P.Count(), 0)
+        assert_eq(table.concat(seen, ","), "create,destroy")
+    end)
+    it("a probe that errors does not break the chain; GC drops old records", function()
+        P.Init { now = function() return T end, probe = function() error("probe boom") end }
+        local cbs = {}
+        P.Wire(cbs)
+        cbs.OnProjectile({ handle = 9, expireTime = 51 })
+        assert_eq(P.Count(), 1)
+        P.GC(53)
+        assert_eq(P.Count(), 0, "past its expire time")
+        cbs.OnProjectile({ handle = 10 })
+        P.GC(50 + P.MAX_AGE_S + 1)
+        assert_eq(P.Count(), 0, "past MAX_AGE_S")
+        P.Init()
+    end)
+end)
+
+describe("lib/item_saves - the 7.42 items and the heals (ledger L-011)", function()
+    -- Engine calls the builders make are replaced here and put back at the end.
+    local saved = {
+        HasState = NPC.HasState, IsAttacking = NPC.IsAttacking, IsHero = NPC.IsHero,
+        GetCastRangeBonus = NPC.GetCastRangeBonus, IsSameTeam = Entity.IsSameTeam,
+        GetCastRange = Ability.GetCastRange, Item = Item,
+    }
+    local function mk(opts)
+        opts = opts or {}
+        local rec = { calls = {}, logs = {}, pushes = {} }
+        local items = opts.items or {}
+        local cfg = {
+            self_npc = function() return { idx = 1, team = 2, pos = { x = 0, y = 0 } } end,
+            item = function(n) return items[n] end,
+            issue_self      = function(i, it) if not it then return false end; rec.calls[#rec.calls+1] = "self:" .. it.name; return true end,
+            issue_target    = function(i, it, t) if not it then return false end; rec.calls[#rec.calls+1] = "target:" .. it.name; return true end,
+            issue_position  = function(i, it, p) if not it then return false end; rec.calls[#rec.calls+1] = "position:" .. it.name; return true end,
+            issue_no_target = function(i, it) if not it then return false end; rec.calls[#rec.calls+1] = "no_target:" .. it.name; return true end,
+            tlog = function(_, name, _) rec.logs[#rec.logs+1] = name end,
+            uname = function(_) return "x" end,
+            dist_to = function(e) return e and e.dist or 9999 end,
+            wand_min_charges = opts.wand_min,
+        }
+        if opts.push then
+            cfg.self_push = function(intent, it, name, d) rec.pushes[#rec.pushes+1] = name .. ":" .. d; return true end
+        end
+        return cfg, rec
+    end
+    local function it_(name, extra) local t = { name = name }; for k, v in pairs(extra or {}) do t[k] = v end; return t end
+    Item = Item or {}
+    Item.GetCurrentCharges = function(it) return it.charges end
+    NPC.IsHero = function(e) return e ~= nil and e.hero == true end
+    Entity.IsSameTeam = function(a, b) return a ~= nil and b ~= nil and a.team == b.team end
+    NPC.HasState = function(e, st) return e ~= nil and e.states ~= nil and e.states[st] == true end
+    NPC.IsAttacking = function(e) return e ~= nil and e.attacking == true end
+    NPC.GetCastRangeBonus = function() return 0 end
+    Ability.GetCastRange = function(a) return a.range or 500 end
+
+    it("build() has the seven new entries; the 24 older ones stay", function()
+        local m = ItemSaves.build(mk())
+        local n = 0
+        for _ in pairs(m) do n = n + 1 end
+        assert_eq(n, 31, "24 + 7 entries")
+        local want = { item_caduceus = "caduceus", item_magic_wand = "wand", item_magic_stick = "stick",
+            item_faerie_fire = "faerie", item_cheese = "cheese", item_heavens_halberd = "halberd",
+            item_skypiercer = "skypiercer", item_force_staff = "force", item_glimmer_cape = "glimmer" }
+        for k, v in pairs(want) do assert_eq(m[k] and m[k].short, v, k) end
+    end)
+    it("Caduceus pushes her through cfg.self_push with 600, like Force Staff; else a self cast", function()
+        local cfg, rec = mk({ push = true, items = { item_caduceus = it_("item_caduceus") } })
+        assert_true(ItemSaves.build(cfg).item_caduceus.fire("i", nil), "fired")
+        assert_eq(rec.pushes[1], "item_caduceus:600")
+        local cfg2, rec2 = mk({ items = { item_caduceus = it_("item_caduceus") } })
+        assert_true(ItemSaves.build(cfg2).item_caduceus.fire("i", nil), "fired without self_push")
+        assert_eq(rec2.calls[1], "self:item_caduceus")
+        local cfg3, rec3 = mk({ push = true })
+        assert_false(ItemSaves.build(cfg3).item_caduceus.fire("i", nil), "no item")
+        assert_eq(#rec3.pushes, 0)
+    end)
+    it("Magic Wand needs wand_min_charges; Magic Stick the same through its own name", function()
+        local cfg, rec = mk({ wand_min = 5, items = { item_magic_wand = it_("item_magic_wand", { charges = 5 }),
+                                                     item_magic_stick = it_("item_magic_stick", { charges = 4 }) } })
+        local m = ItemSaves.build(cfg)
+        assert_true(m.item_magic_wand.fire("i"), "5 charges, 5 needed")
+        assert_eq(rec.calls[1], "no_target:item_magic_wand")
+        assert_false(m.item_magic_stick.fire("i"), "4 charges, 5 needed")
+        assert_eq(#rec.calls, 1, "no cast for the stick")
+        assert_eq(rec.logs[#rec.logs], "wand_skip_charges")
+        local cfg2 = mk({ items = { item_magic_wand = it_("item_magic_wand", { charges = 0 }) } })
+        assert_false(ItemSaves.build(cfg2).item_magic_wand.fire("i"), "no minimum set: 1 charge needed")
+    end)
+    it("Faerie Fire and Cheese are bare no-target casts; no item, no cast", function()
+        local cfg, rec = mk({ items = { item_faerie_fire = it_("item_faerie_fire"), item_cheese = it_("item_cheese") } })
+        local m = ItemSaves.build(cfg)
+        assert_true(m.item_faerie_fire.fire("i") and m.item_cheese.fire("i"), "both fired")
+        assert_eq(table.concat(rec.calls, ","), "no_target:item_faerie_fire,no_target:item_cheese")
+        assert_false(ItemSaves.build(mk()).item_cheese.fire("i"), "no cheese")
+    end)
+    it("Halberd: an attacking enemy hero in range only; Skypiercer through its own name", function()
+        local cfg, rec = mk({ items = { item_heavens_halberd = it_("item_heavens_halberd"),
+                                        item_skypiercer = it_("item_skypiercer") } })
+        local m = ItemSaves.build(cfg)
+        local function foe(extra)
+            local e = { idx = 7, team = 3, hero = true, attacking = true, dist = 400, pos = { x = 400, y = 0 } }
+            for k, v in pairs(extra or {}) do e[k] = v end
+            return e
+        end
+        assert_true(m.item_heavens_halberd.fire("i", foe()), "attacking foe at 400")
+        assert_eq(rec.calls[1], "target:item_heavens_halberd")
+        assert_false(m.item_heavens_halberd.fire("i", foe({ attacking = false })), "not attacking")
+        assert_false(m.item_heavens_halberd.fire("i", foe({ dist = 600, pos = { x = 600, y = 0 } })), "beyond 500")
+        assert_false(m.item_heavens_halberd.fire("i", foe({ team = 2 })), "an ally")
+        assert_false(m.item_heavens_halberd.fire("i", foe({ hero = false })), "a creep")
+        assert_false(m.item_heavens_halberd.fire("i", foe({ states = { MODIFIER_STATE_MAGIC_IMMUNE = true } })), "spell immune")
+        assert_false(m.item_heavens_halberd.fire("i", foe({ states = { MODIFIER_STATE_DEBUFF_IMMUNE = true } })), "debuff immune")
+        assert_false(m.item_heavens_halberd.fire("i", nil), "no caster")
+        assert_true(m.item_skypiercer.fire("i", foe()), "Skypiercer")
+        assert_eq(rec.calls[#rec.calls], "target:item_skypiercer")
+        assert_eq(#rec.calls, 2, "two casts in all")
+    end)
+    NPC.HasState, NPC.IsAttacking, NPC.IsHero = saved.HasState, saved.IsAttacking, saved.IsHero
+    NPC.GetCastRangeBonus, Entity.IsSameTeam = saved.GetCastRangeBonus, saved.IsSameTeam
+    Ability.GetCastRange, Item = saved.GetCastRange, saved.Item
+end)
+
+describe("lib/threat_data - Caduceus and the new items' keys (ledger L-012)", function()
+    local TD = require("lib.threat_data")
+    it("Caduceus has Force Staff's two kinds and its 600 push", function()
+        local k = TD.SAVE_KIND.item_caduceus
+        assert_true(k ~= nil, "SAVE_KIND.item_caduceus")
+        assert_eq(table.concat(k, ","), table.concat(TD.SAVE_KIND.item_force_staff, ","))
+        assert_eq(TD.SAVE_PUSH_DISTANCE.item_caduceus, 600)
+    end)
+    it("Caduceus counters exactly the threats Force Staff counters", function()
+        local n, diff = 0, {}
+        for mod in pairs(TD.THREATS_ON_SELF) do
+            n = n + 1
+            if TD.SaveCounters("item_caduceus", mod) ~= TD.SaveCounters("item_force_staff", mod) then diff[#diff + 1] = mod end
+        end
+        assert_true(n > 50, "the catalog has its threats")
+        assert_eq(#diff, 0, "differ on: " .. table.concat(diff, ","))
+    end)
+    it("cooldown tiers for the seven new names; no kind for the disarm and the heals", function()
+        for _, nm in ipairs({ "item_caduceus", "item_heavens_halberd", "item_skypiercer", "item_magic_wand",
+                              "item_magic_stick", "item_faerie_fire", "item_cheese" }) do
+            assert_true(TD.SAVE_COOLDOWN_TIER[nm] ~= nil, "tier of " .. nm)
+        end
+        assert_eq(TD.SAVE_COOLDOWN_TIER.item_cheese, "high")
+        for _, nm in ipairs({ "item_heavens_halberd", "item_magic_wand", "item_cheese" }) do
+            assert_true(TD.SAVE_KIND[nm] == nil, "no kind for " .. nm)
+        end
+    end)
+end)
+
+describe("lib/defense - the save_upgrades option (ledger L-013)", function()
+    local Defense = require("lib.defense")
+    local TD_STUB = {
+        CategoryOf = function(mod) return ({ modifier_stub_gap = "close_gap" })[mod] end,
+        CATEGORY_CHAINS = { close_gap = { "item_glimmer_cape", "item_force_staff", "item_ghost" } },
+    }
+    local CAT = { "item_glimmer_cape", "item_force_staff", "item_ghost" }
+    local DEFAULT = { "item_force_staff" }
+    local function mk(opts)
+        opts = opts or {}
+        return Defense.New {
+            anim_save_overrides = {}, hero_save_overrides = opts.hero or {}, patched_recommended = {},
+            category_chains = { close_gap = CAT }, default_chain = DEFAULT,
+            TD = TD_STUB, tlog = function() end, tlog_level = function() return 0 end,
+            now = function() return 0 end,
+            ability_injections = opts.injections, post_pick_filter = opts.ppf,
+            save_upgrades = opts.up,
+        }
+    end
+    local UP = { item_force_staff = { "item_caduceus" } }
+    it("without the option the chain is the same table as before", function()
+        local d = mk({})
+        local chain, auth = d:ResolveSaveOrder("modifier_stub_gap", nil, nil, nil)
+        assert_true(rawequal(chain, CAT), "identity")
+        assert_false(auth)
+    end)
+    it("the upgrade goes right after its base; the picked table is not changed", function()
+        local d = mk({ up = UP })
+        local chain, auth = d:ResolveSaveOrder("modifier_stub_gap", nil, nil, nil)
+        assert_eq(table.concat(chain, ","), "item_glimmer_cape,item_force_staff,item_caduceus,item_ghost")
+        assert_false(auth, "authority unchanged")
+        assert_eq(#CAT, 3, "the shared chain keeps three entries")
+        local again = d:ResolveSaveOrder("modifier_stub_gap", nil, nil, nil)
+        assert_true(rawequal(chain, again), "memoized per picked table")
+        local dflt = d:ResolveSaveOrder(nil, nil, nil, nil)
+        assert_eq(table.concat(dflt, ","), "item_force_staff,item_caduceus", "default chain too")
+    end)
+    it("an upgrade the chain already holds is not added twice; no base, no change", function()
+        local HELD = { "item_caduceus", "item_force_staff" }
+        local d = mk({ up = UP, hero = { modifier_x = HELD, modifier_y = { "item_ghost" } } })
+        local c1, auth = d:ResolveSaveOrder("modifier_x", nil, nil, nil)
+        assert_true(rawequal(c1, HELD), "nothing to add: the same table")
+        assert_true(auth, "an override stays authoritative")
+        local c2 = d:ResolveSaveOrder("modifier_y", nil, nil, nil)
+        assert_eq(table.concat(c2, ","), "item_ghost")
+    end)
+    it("composed chains are upgraded, and post_pick_filter sees the upgraded chain", function()
+        local seen
+        local d = mk({ up = UP, injections = { { save = "hero_e", categories = { "close_gap" }, anchor = "head" } },
+                       ppf = function(picked) seen = table.concat(picked, ","); return nil end })
+        local chain, auth = d:ResolveSaveOrder("modifier_stub_gap", nil, nil, nil)
+        assert_eq(table.concat(chain, ","), "hero_e,item_glimmer_cape,item_force_staff,item_caduceus,item_ghost")
+        assert_true(auth, "composed stays authoritative")
+        assert_eq(seen, table.concat(chain, ","), "the filter got the upgraded chain")
+    end)
+end)
+
+describe("lib/hud - the status panel's line model (ledger L-014)", function()
+    local Hud = require("lib.hud")
+    local T = 100
+    local function clock() return T end
+    local function lines(h) return table.concat(h:Lines(), "|") end
+    it("slots show in their order, a slot not listed comes after them, nil or empty clears", function()
+        T = 100
+        local h = Hud.New({ slots = { "state", "target", "hold" }, now = clock })
+        h:Set("hold", "Shriek held")
+        h:Set("extra", "x")
+        h:Set("state", "Standing")
+        assert_eq(lines(h), "Standing|Shriek held|x")
+        h:Set("hold", nil)
+        h:Set("extra", "")
+        assert_eq(lines(h), "Standing")
+        assert_eq(h:Get("state"), "Standing")
+        assert_eq(h:Get("hold"), nil)
+        h:Set("extra", "back")
+        assert_eq(lines(h), "Standing|back", "a cleared slot keeps its place in the order")
+    end)
+    it("max_lines: the slots first, then the newest events that fit, oldest of them first", function()
+        local h = Hud.New({ max_lines = 4, max_events = 3, slots = { "a", "b" }, now = clock })
+        h:Set("a", "A"); h:Set("b", "B")
+        for i = 1, 5 do h:Push("e" .. i) end
+        assert_eq(#h.events, 3, "the buffer keeps max_events")
+        assert_eq(lines(h), "A|B|e4|e5")
+        h:Set("b", nil)
+        assert_eq(lines(h), "A|e3|e4|e5")
+        local h2 = Hud.New({ max_lines = 2, slots = { "a", "b", "c" } })
+        h2:Set("a", "A"); h2:Set("b", "B"); h2:Set("c", "C"); h2:Push("e")
+        assert_eq(lines(h2), "A|B", "slots that do not fit and the events wait")
+    end)
+    it("the same text as the newest event renews it instead of adding a line", function()
+        local h = Hud.New({ now = clock, ttl = 5 })
+        T = 100; h:Push("save: glimmer"); T = 104; h:Push("save: glimmer")
+        assert_eq(#h.events, 1)
+        T = 108
+        assert_eq(lines(h), "save: glimmer", "renewed at 104, still there at 108")
+        h:Push("other"); h:Push("save: glimmer")
+        assert_eq(#h.events, 3, "not the newest one: a new line")
+    end)
+    it("expiry: a slot with a ttl, an event after opts.ttl, a clock that goes back", function()
+        T = 100
+        local h = Hud.New({ now = clock, ttl = 2, slots = { "state", "hold" } })
+        h:Set("state", "fixed"); h:Set("hold", "held", 3); h:Push("ev")
+        T = 101.9; assert_eq(lines(h), "fixed|held|ev")
+        T = 102.5; assert_eq(lines(h), "fixed|held", "the event is gone")
+        T = 103.5; assert_eq(lines(h), "fixed", "the slot's ttl is over")
+        h:Set("hold", "again", 3); h:Push("ev2")
+        T = 50; assert_eq(lines(h), "fixed", "time went back: the lines with a ttl end")
+        assert_eq(h:Get("hold"), nil)
+        h:Clear()
+        assert_eq(lines(h), "", "Clear empties it")
+    end)
+    it("no clock: time stands still and nothing expires, the buffer still rolls", function()
+        local h = Hud.New({ max_events = 2 })
+        h:Set("s", "x", 0.1); h:Push("1"); h:Push("2"); h:Push("3")
+        assert_eq(lines(h), "x|2|3")
+        local h2 = Hud.New({ now = function() error("boom") end })
+        h2:Push("ok")
+        assert_eq(h2:Time(), 0, "a failing clock reads 0")
+        assert_eq(lines(h2), "ok")
+        local h3 = Hud.New({ max_events = 0 })
+        h3:Push("x")
+        assert_eq(lines(h3), "", "max_events 0: no events")
+    end)
+    it("long lines are cut with .. and never inside a UTF-8 letter; line breaks become spaces", function()
+        assert_eq(Hud.Cut("abcdefghij", 6), "abcd..")
+        assert_eq(Hud.Cut("abcdef", 6), "abcdef")
+        assert_eq(Hud.Cut("abc", 1), ".")
+        assert_eq(Hud.Cut("abc", 0), "")
+        assert_eq(Hud.Cut(nil, 5), "")
+        local ru = "\208\154\209\128\208\184\208\186 \209\131\208\180\208\181\209\128\208\182\208\176\208\189"
+        assert_eq(Hud.Len(ru), 12, "12 letters, two bytes each but the space")
+        local c = Hud.Cut(ru, 7)
+        assert_eq(Hud.Len(c), 7)
+        assert_eq(c, "\208\154\209\128\208\184\208\186 ..")
+        if utf8 then assert_true(utf8.len(c) ~= nil, "valid UTF-8") end
+        local h = Hud.New({ max_chars = 10 })
+        h:Set("s", "line one\nline two")
+        assert_eq(h:Get("s"), "line one..")
+        h:Push("a\r\n\tb")
+        assert_eq(h:Lines()[2], "a b")
+    end)
+    it("ToLabels writes each label once, '-' when a label has no line, and survives bad widgets", function()
+        local writes = {}
+        local function label(name)
+            return { ForceLocalization = function(self, s) writes[#writes + 1] = name .. "=" .. s; self.text = s end }
+        end
+        local a, b, c = label("a"), label("b"), label("c")
+        local h = Hud.New({ slots = { "x", "y" } })
+        h:Set("x", "one"); h:Set("y", "two")
+        assert_eq(h:ToLabels({ a, b, c }), 3)
+        assert_eq(table.concat(writes, ","), "a=one,b=two,c=-")
+        assert_eq(h:ToLabels({ a, b, c }), 0, "unchanged: nothing written")
+        h:Set("y", "TWO")
+        assert_eq(h:ToLabels({ a, b, c }), 1)
+        assert_eq(b.text, "TWO")
+        assert_eq(h:ToLabels({ a }, nil, { "given" }), 1, "lines can be passed in")
+        assert_eq(a.text, "given")
+        local thrower = { ForceLocalization = function() error("nope") end }
+        local settext = { SetText = function(self, s) self.text = s end }
+        local strict = setmetatable({}, { __index = function() error("no such field") end })
+        local h2 = Hud.New({})
+        h2:Set("x", "v")
+        assert_eq(h2:ToLabels({ thrower, settext, strict }), 1, "only SetText took its line")
+        assert_eq(settext.text, "-", "label 2 has no line")
+        assert_eq(h2:ToLabels("not a table"), 0)
+        assert_false(Hud.SetLabel(nil, "x"))
+        h2:ResetLabels()
+        assert_eq(h2:ToLabels({ settext }), 1, "after ResetLabels it writes again")
+        assert_eq(settext.text, "v")
+    end)
+    it("the model runs on the Lua base library alone: no engine global, no global written", function()
+        local path = assert(package.searchpath("lib.hud", package.path))
+        local f = assert(io.open(path, "r"))
+        local src = f:read("a")
+        f:close()
+        local env = { string = string, table = table, math = math, pcall = pcall, type = type,
+            tostring = tostring, tonumber = tonumber, setmetatable = setmetatable, ipairs = ipairs }
+        local H2 = assert(load(src, "=hud", "t", env))()
+        local h = H2.New({ slots = { "a" }, now = function() return 5 end, ttl = 1 })
+        h:Set("a", "A"); h:Push("e")
+        assert_eq(table.concat(h:Lines(), "|"), "A|e")
+        assert_eq(h:ToLabels({ { ForceLocalization = function(self, s) self.s = s end } }), 1)
+        local ok, err = h:Draw(10, 10, {})
+        assert_false(ok, "no Render: Draw says so")
+        assert_eq(type(err), "string")
+        local n = 0
+        for _ in pairs(env) do n = n + 1 end
+        assert_eq(n, 9, "the module wrote no global")
+    end)
+    it("Draw: one box, one text per line, slot colours, the font loaded once; nothing to draw draws nothing", function()
+        local saved = { Render = Render, Vec2 = Vec2, Color = Color }
+        local calls = {}
+        Render = {
+            LoadFont = function(name) calls[#calls + 1] = "font:" .. name; return 7 end,
+            TextSize = function(_, size, s) return { x = #s * 7, y = size } end,
+            FilledRect = function(p1, p2) calls[#calls + 1] = string.format("rect:%d,%d-%d,%d", p1.x, p1.y, p2.x, p2.y) end,
+            Text = function(_, _, s, p, col) calls[#calls + 1] = string.format("text:%s@%d,%d:%s", s, p.x, p.y, col.name) end,
+        }
+        Vec2 = function(x, y) return { x = x, y = y } end
+        Color = function(r, g, b, a) return { name = string.format("%d.%d.%d.%d", r, g, b, a) } end
+        local okrun, err = pcall(function()
+            local h = Hud.New({ slots = { "state", "warn" } })
+            assert_false(h:Draw(100, 50, {}), "empty: no box")
+            assert_eq(#calls, 0, "and no Render call")
+            h:Set("state", "abc"); h:Set("warn", "abcdef")
+            assert_true(h:Draw(100, 50, { size = 10, pad = 5, gap = 2, colors = { warn = { name = "orange" } } }))
+            assert_eq(calls[1], "font:Tahoma")
+            assert_eq(calls[2], "rect:95,45-147,77", "the widest line is 42 px; two lines of 12 px")
+            assert_eq(calls[3], "text:abc@100,50:225.225.225.255")
+            assert_eq(calls[4], "text:abcdef@100,62:orange")
+            calls = {}
+            assert_true(h:Draw(0, 0, { title = "Bex", size = 10, pad = 0, gap = 0 }))
+            assert_eq(calls[1], "rect:0,0-42,30")
+            assert_eq(calls[2], "text:Bex@0,0:225.225.225.255", "the title first")
+            assert_eq(#calls, 4, "no second font load")
+            calls = {}
+            assert_true(h:Draw(0, 0, { entries = { { slot = "warn", text = "given" } } }))
+            assert_eq(calls[2], "text:given@0,0:225.225.225.255", "entries can be passed in")
+            Render.FilledRect = function() error("render broke") end
+            local ok, e = h:Draw(0, 0, {})
+            assert_false(ok)
+            assert_true(tostring(e):find("render broke", 1, true) ~= nil, "the error comes back")
+        end)
+        Render, Vec2, Color = saved.Render, saved.Vec2, saved.Color
+        if not okrun then error(err, 0) end
+    end)
+end)
+
+describe("lib/threat_data - CategoryOrNil, and the view a brain hands lib/defense (ledger L-015)", function()
+    local TD = require("lib.threat_data")
+    local Defense = require("lib.defense")
+    it("CategoryOrNil answers what CategoryOf answers for every filed modifier", function()
+        local n = 0
+        for mod, cat in pairs(TD.THREAT_CATEGORY) do
+            n = n + 1
+            assert_eq(TD.CategoryOrNil(mod), cat, mod)
+            assert_eq(TD.CategoryOf(mod), cat, mod)
+        end
+        assert_true(n > 100, "the table is there")
+    end)
+    it("an unknown modifier: nil from CategoryOrNil, \"reactive\" from CategoryOf as before", function()
+        assert_eq(TD.CategoryOrNil("modifier_not_in_the_catalog"), nil)
+        assert_eq(TD.CategoryOrNil(nil), nil)
+        assert_eq(TD.CategoryOf("modifier_not_in_the_catalog"), "reactive", "CategoryOf unchanged")
+        assert_eq(TD.CategoryOf(nil), "reactive", "CategoryOf unchanged")
+    end)
+    local function mk(td)
+        return Defense.New {
+            anim_save_overrides = {}, hero_save_overrides = {}, patched_recommended = {},
+            category_chains = TD.CATEGORY_CHAINS, default_chain = { "item_force_staff" },
+            TD = td, tlog = function() end, tlog_level = function() return 0 end,
+            now = function() return 0 end,
+            ability_injections = { { save = "hero_engorge", categories = { "close_gap" }, anchor = "head" } },
+        }
+    end
+    local VIEW = setmetatable({ CategoryOf = TD.CategoryOrNil }, { __index = TD })
+    it("the view: an unknown modifier with the hint close_gap gets the composed chain, the hero's save at its head", function()
+        local chain, auth = mk(VIEW):ResolveSaveOrder("modifier_not_in_the_catalog", "close_gap", nil, nil)
+        assert_eq(chain[1], "hero_engorge")
+        assert_true(auth, "a composed chain is authoritative")
+        assert_eq(#chain, #TD.CATEGORY_CHAINS.close_gap + 1, "the whole close_gap backbone behind it")
+    end)
+    it("(control) the module itself: the same call gets the bare close_gap chain, no hero save", function()
+        local chain, auth = mk(TD):ResolveSaveOrder("modifier_not_in_the_catalog", "close_gap", nil, nil)
+        assert_true(rawequal(chain, TD.CATEGORY_CHAINS.close_gap), "the category_hint tier")
+        assert_false(auth)
+    end)
+    it("(control) a filed modifier resolves the same through the view and the module", function()
+        local a = mk(VIEW):ResolveSaveOrder("modifier_slark_pounce", nil, nil, nil)
+        local b = mk(TD):ResolveSaveOrder("modifier_slark_pounce", nil, nil, nil)
+        assert_eq(table.concat(a, ","), table.concat(b, ","))
+        assert_eq(a[1], "hero_engorge", "close_gap's composed chain")
+    end)
+end)
+
+describe("lib/threat_data - BKB_FULLY_BLOCKS and HIGH_CD_SAVES, Lina's gate lists (ledger L-016)", function()
+    -- the tree's root through package.path, so this also runs when the suite is
+    -- started from another folder (Bex's run_all.py runs it through lib_suite.py)
+    local function tree_path(rel)
+        local p = package.searchpath("lib.threat_data", package.path)
+        return ((p and p:gsub("lib[/\\]threat_data%.lua$", "")) or "") .. rel
+    end
+    local TD = require("lib.threat_data")
+    local function keys(t)
+        local out = {}
+        for k, v in pairs(t) do
+            assert_eq(v, true, "every value is true: " .. tostring(k))
+            out[#out + 1] = k
+        end
+        table.sort(out)
+        return out
+    end
+    it("BKB_FULLY_BLOCKS: seven rows (Lina's six and, since L-045, Scythe of Vyse's), each a filed threat", function()
+        local ks = keys(TD.BKB_FULLY_BLOCKS)
+        assert_eq(#ks, 7)
+        for _, m in ipairs(ks) do
+            assert_true(TD.CategoryOrNil(m) ~= nil, m .. " has a category")
+        end
+    end)
+    it("BKB_FULLY_BLOCKS never lists a threat that pierces BKB (Lina v0.5.23)", function()
+        for _, m in ipairs({ "modifier_doom_bringer_doom", "modifier_legion_commander_duel",
+                             "modifier_lion_finger_of_death", "modifier_pugna_life_drain",
+                             "modifier_axe_berserkers_call" }) do
+            assert_eq(TD.BKB_FULLY_BLOCKS[m], nil, m)
+        end
+    end)
+    it("HIGH_CD_SAVES: seven saves, each one SAVE_KIND knows", function()
+        local ks = keys(TD.HIGH_CD_SAVES)
+        assert_eq(#ks, 7)
+        for _, s in ipairs(ks) do
+            assert_true(TD.SAVE_KIND[s] ~= nil, s .. " is a save")
+        end
+    end)
+    it("while Lina keeps her own copy, both lists equal hers (BKB_FULLY_BLOCKS: plus Vyse's row, L-045)", function()
+        local f = io.open(tree_path("Lina/Lina.lua"), "r")
+        if not f then
+            print("  SKIP  Lina's gate lists: Lina/Lina.lua not present in this tree")
+            return
+        end
+        local src = f:read("a"); f:close()
+        local function block(open_pat, close_pat)
+            local a = src:find(open_pat)
+            assert_true(a ~= nil, "found in Lina.lua: " .. open_pat)
+            local b = src:find(close_pat, a)
+            assert_true(b ~= nil, "end of the block after " .. open_pat)
+            local set, n = {}, 0
+            for k in src:sub(a, b):gmatch("\n%s*([%w_]+)%s*=%s*true") do set[k] = true; n = n + 1 end
+            assert_true(n > 0, "rows read from " .. open_pat)
+            return set
+        end
+        local bkb = block("\nlocal LINA_BKB_TRULY_BLOCKED_MODS = {", "\n}")
+        local hcd = block("\n%s*high_cd_saves = {", "\n%s*},")
+        local function same(a, b, what)
+            for k in pairs(a) do assert_true(b[k] == true, what .. ": " .. k .. " only in Lina's") end
+            for k in pairs(b) do assert_true(a[k] == true, what .. ": " .. k .. " only in the lib's") end
+        end
+        bkb.modifier_sheepstick_debuff = true   -- L-045 (Bex v0.6.2): the one row the lib has and hers has not
+        same(bkb, TD.BKB_FULLY_BLOCKS, "BKB_FULLY_BLOCKS")
+        same(hcd, TD.HIGH_CD_SAVES, "HIGH_CD_SAVES")
+    end)
+end)
+
+describe("lib/threat_data - Bex & Bogg as an enemy (ledger L-017)", function()
+    local TD = require("lib.threat_data")
+    local MODS = { "modifier_bex_madness_debuff", "modifier_bex_cosmic_horrors_rooted",
+                   "modifier_bex_eldritch_grasp_latch", "modifier_bex_engorge_victim",
+                   "modifier_bex_howling_mass_victim" }
+    local function kept(m)
+        local out = {}
+        for _, it in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(it, m) then out[#out + 1] = it end
+        end
+        return table.concat(out, ",")
+    end
+    it("each of the five has a self row, a category with a chain, a severity, a profile and its counters", function()
+        for _, m in ipairs(MODS) do
+            assert_true(TD.THREATS_ON_SELF[m] ~= nil, m .. " in THREATS_ON_SELF")
+            assert_true(TD.CATEGORY_CHAINS[TD.CategoryOrNil(m) or ""] ~= nil, m .. " has a category with a chain")
+            assert_true(TD.THREAT_SEVERITY[m] ~= nil, m .. " has a severity")
+            assert_true(TD.THREAT_PROFILE[m] ~= nil and TD.THREAT_COUNTER[m] ~= nil, m .. " has a profile and counters")
+        end
+    end)
+    it("none is hard_disable or channel_on_me, and the root does not break a channel", function()
+        for _, m in ipairs(MODS) do
+            local r = TD.THREATS_ON_SELF[m].role
+            assert_true(r ~= "hard_disable" and r ~= "channel_on_me", m .. " role " .. tostring(r))
+        end
+        assert_eq(TD.THREATS_ON_SELF.modifier_bex_cosmic_horrors_rooted.breaks_channel, nil)
+    end)
+    it("Mad and swallowed are informational: he can cast nothing then", function()
+        for _, m in ipairs({ "modifier_bex_madness_debuff", "modifier_bex_engorge_victim",
+                             "modifier_bex_howling_mass_victim" }) do
+            assert_eq(TD.THREATS_ON_SELF[m].save, "informational", m)
+        end
+        assert_eq(table.concat(TD.THREAT_COUNTER.modifier_bex_madness_debuff, ","), "dispel_strong",
+            "only someone else's strong dispel ends the Mad state")
+    end)
+    it("the chains each row keeps after its counters", function()
+        assert_eq(kept("modifier_bex_cosmic_horrors_rooted"),
+            "item_cyclone,item_wind_waker,item_manta,item_disperser,item_black_king_bar", "Q's root: no Blink")
+        assert_eq(kept("modifier_bex_eldritch_grasp_latch"),
+            "item_force_staff,item_hurricane_pike,item_blink,item_swift_blink,item_arcane_blink", "the latch: out of reach")
+        assert_eq(kept("modifier_bex_engorge_victim"),
+            "item_hurricane_pike,item_force_staff,item_blink,item_arcane_blink,item_swift_blink,item_black_king_bar,item_cyclone,item_wind_waker",
+            "Engorge's cast point")
+        assert_eq(kept("modifier_bex_howling_mass_victim"), kept("modifier_bex_engorge_victim"), "Valve's name answers the same")
+    end)
+    it("ABILITY_TO_THREAT: Q, W and Engorge map to their rows; the Shriek, the Mass and the Tendril to nothing", function()
+        assert_eq(TD.ABILITY_TO_THREAT.bex_cosmic_horrors, "modifier_bex_cosmic_horrors_rooted")
+        assert_eq(TD.ABILITY_TO_THREAT.bex_eldritch_grasp, "modifier_bex_eldritch_grasp_latch")
+        assert_eq(TD.ABILITY_TO_THREAT.bex_engorge, "modifier_bex_engorge_victim")
+        assert_eq(TD.ABILITY_TO_THREAT.bex_shriek, nil)
+        assert_eq(TD.ABILITY_TO_THREAT.bex_howling_mass, nil)
+        assert_eq(TD.ABILITY_TO_THREAT.bex_tendril, nil)
+    end)
+    it("lib/channel_gate reads Grasp and Engorge as her channel breakers, not Q", function()
+        local CG = require("lib.channel_gate")
+        local AD = require("lib.ability_data")
+        local HD = require("lib.hero_data")
+        local br = CG.Breakers(HD.Get("npc_dota_hero_bex").abilities, AD, TD) or {}
+        local got = {}
+        for _, b in ipairs(br) do got[#got + 1] = b.ability .. "@" .. b.range .. (b.ult and "u" or "") end
+        assert_eq(table.concat(got, ","), "bex_eldritch_grasp@700,bex_engorge@250u")
+    end)
+    it("ENEMY_CHANNEL_MODIFIERS has her standing Shriek, not the blast in Mass form", function()
+        assert_eq(TD.ENEMY_CHANNEL_MODIFIERS.modifier_bex_shriek, true)
+        assert_eq(TD.ENEMY_CHANNEL_MODIFIERS.modifier_bex_shriek_radial, nil)
+    end)
+end)
+
+describe("lib/anim_maps - maps for the heroes that had none (ledger L-018)", function()
+    -- the tree's root through package.path, so this also runs when the suite is
+    -- started from another folder (Bex's run_all.py runs it through lib_suite.py)
+    local function tree_path(rel)
+        local p = package.searchpath("lib.threat_data", package.path)
+        return ((p and p:gsub("lib[/\\]threat_data%.lua$", "")) or "") .. rel
+    end
+    local HD = require("lib.hero_data")
+    local AM = require("lib.anim_maps")
+    local maps = {}
+    AM.RegisterAll({ RegisterMap = function(u, m) maps[u] = m end,
+                     RegisterParticle = function() end, RegisterParticlePattern = function() end })
+    local NEW = { "abyssal_underlord", "axe", "bex", "legion_commander", "queenofpain", "razor",
+                  "skeleton_king", "techies" }
+    local NONE = { "invoker", "wisp", "sniper", "largo", "viper", "undying", "dazzle",
+                   "templar_assassin", "ursa", "weaver" }
+    local ROLES = { gap_close = true, hard_disable = true, channel_start = true, ult_burst = true }
+    it("118 heroes: the eight new ones have a map, the ten named in the header have none", function()
+        local n = 0
+        for _ in pairs(maps) do n = n + 1 end
+        assert_eq(n, 118)
+        for _, h in ipairs(NEW) do assert_true(maps["npc_dota_hero_" .. h] ~= nil, h) end
+        for _, h in ipairs(NONE) do assert_eq(maps["npc_dota_hero_" .. h], nil, h) end
+    end)
+    it("each new row: the hero's own ability, a role lib/anim's subscribers answer, a numeric range when set", function()
+        local rows = 0
+        for _, h in ipairs(NEW) do
+            local own = {}
+            for _, a in ipairs(HD.Get("npc_dota_hero_" .. h).abilities) do own[a] = true end
+            for _, e in pairs(maps["npc_dota_hero_" .. h]) do
+                rows = rows + 1
+                assert_true(own[e.ability], h .. ": " .. e.ability)
+                assert_true(ROLES[e.role], e.ability .. " role " .. tostring(e.role))
+                assert_true(e.range == nil or type(e.range) == "number", e.ability .. " range")
+            end
+        end
+        assert_eq(rows, 11)
+    end)
+    it("each new row sits on its spell's AbilityCastAnimation in the 7.42a game files", function()
+        local f = io.open(tree_path("game_data/npc_abilities.json"), "r")
+        if not f then
+            print("  SKIP  KV activities: game_data/npc_abilities.json not present in this tree")
+            return
+        end
+        local kv = f:read("a"); f:close()
+        local function activity(ab)
+            local a = kv:find('\n    "' .. ab .. '": {', 1, true)
+            assert_true(a ~= nil, ab .. " in the KV file")
+            local b = kv:find('\n    "', a + 1, true) or #kv
+            return kv:sub(a, b):match('"AbilityCastAnimation": "([%w_]+)"')
+        end
+        local function key_of(act)
+            local n = act and act:match("^ACT_DOTA_CAST_ABILITY_(%d)$")
+            if n then return AM.AB[tonumber(n)] end
+            return act and AM.ACT[act:gsub("^ACT_DOTA_", "")]
+        end
+        for _, h in ipairs(NEW) do
+            for k, e in pairs(maps["npc_dota_hero_" .. h]) do
+                local act = activity(e.ability)
+                assert_eq(k, key_of(act), e.ability .. " plays " .. tostring(act))
+            end
+        end
+    end)
+    it("Bex: the Shriek on its channel activity, Engorge on cast slot 3 with no aim; no Grasp, Mass or Tendril row", function()
+        local m = maps.npc_dota_hero_bex
+        assert_eq(m[AM.ACT.CHANNEL_ABILITY_3].ability, "bex_shriek")
+        assert_eq(m[AM.ACT.CHANNEL_ABILITY_3].role, "channel_start")
+        assert_eq(m[AM.AB[3]].ability, "bex_engorge")
+        assert_true(m[AM.AB[3]].instant_target == true, "no facing gate")
+        assert_eq(m[AM.AB[1]].ability, "bex_cosmic_horrors")
+        assert_eq(m[AM.AB[2]], nil, "Grasp")
+        assert_eq(m[AM.AB[4]], nil, "the Mass")
+        assert_eq(m[AM.AB[5]], nil, "the Tendril")
+    end)
+    it("the extra activities come from Enum.GameActivity when it has them, else UCZone's numbers", function()
+        local saved = Enum
+        Enum = { GameActivity = { ACT_DOTA_CAST_ABILITY_1 = 11, ACT_DOTA_OVERRIDE_ABILITY_1 = 21,
+                                  ACT_DOTA_CHANNEL_ABILITY_3 = 22 } }
+        local ok, fresh = pcall(function() return assert(loadfile(tree_path("lib/anim_maps.lua")))() end)
+        Enum = { GameActivity = {} }
+        local ok2, bare = pcall(function() return assert(loadfile(tree_path("lib/anim_maps.lua")))() end)
+        Enum = saved
+        assert_true(ok and ok2, tostring(fresh) .. " / " .. tostring(bare))
+        assert_eq(fresh.ACT.OVERRIDE_ABILITY_1, 21)
+        assert_eq(fresh.ACT.CHANNEL_ABILITY_3, 22)
+        assert_eq(fresh.AB[1], 11)
+        assert_eq(bare.ACT.OVERRIDE_ABILITY_1, 1516)
+        assert_eq(bare.ACT.CHANNEL_ABILITY_3, 1522)
+    end)
+end)
+
+describe("lib/threat_data - BREAKS_CHANNEL, one list of what ends a channel (ledger L-019)", function()
+    local TD = require("lib.threat_data")
+    local AD = require("lib.ability_data")
+    local KINDS = { stun = true, hex = true, sleep = true, fear = true, taunt = true, silence = true,
+                    forced_move = true, hidden = true }
+    it("the misses FEATURE_RESEARCH.md T3 names are in", function()
+        for _, n in ipairs({ "sandking_burrowstrike", "magnataur_skewer", "faceless_void_chronosphere",
+                             "pudge_meat_hook", "enigma_black_hole", "lion_impale", "luna_lucent_beam" }) do
+            assert_true(TD.BREAKS_CHANNEL[n] ~= nil, n .. " is listed")
+        end
+    end)
+    it("the plan's over-counts, and the roots, slows and links lib/channel_gate counts, are out", function()
+        for _, n in ipairs({ "crystal_maiden_freezing_field", "ancient_apparition_ice_blast", "earthshaker_echo_slam",
+                             "arc_warden_flux", "huskar_life_break", "lycan_howl",
+                             "broodmother_sticky_snare", "furion_sprout", "lone_druid_spirit_bear_entangle",
+                             "meepo_earthbind", "oracle_fortunes_end", "shadow_demon_demonic_purge",
+                             "visage_grave_chill", "grimstroke_soul_chain", "juggernaut_omni_slash",
+                             "night_stalker_void", "bex_cosmic_horrors" }) do
+            assert_eq(TD.BREAKS_CHANNEL[n], nil, n .. " is not listed")
+        end
+    end)
+    it("every key is an ability in lib/ability_data and every value a known kind", function()
+        local n = 0
+        for name, kind in pairs(TD.BREAKS_CHANNEL) do
+            n = n + 1
+            assert_true(AD.ABILITIES[name] ~= nil, name .. " is an ability")
+            assert_true(KINDS[kind] == true, name .. ": kind " .. tostring(kind))
+        end
+        assert_eq(n, 154)
+    end)
+    it("the kinds of a few anchors", function()
+        local want = { axe_berserkers_call = "taunt", legion_commander_duel = "taunt", lion_voodoo = "hex",
+                       shadow_shaman_voodoo = "hex", obsidian_destroyer_astral_imprisonment = "hidden",
+                       bex_engorge = "hidden", naga_siren_song_of_the_siren = "sleep", pudge_meat_hook = "forced_move",
+                       bex_eldritch_grasp = "forced_move", doom_bringer_doom = "silence",
+                       drow_ranger_wave_of_silence = "silence", muerta_dead_shot = "fear", sven_storm_bolt = "stun" }
+        for name, kind in pairs(want) do assert_eq(TD.BREAKS_CHANNEL[name], kind, name) end
+    end)
+    it("BreaksChannel answers the kind, or nil for a root, an unknown name and a non-string", function()
+        assert_eq(TD.BreaksChannel("lion_impale"), "stun")
+        assert_eq(TD.BreaksChannel("meepo_earthbind"), nil)
+        assert_eq(TD.BreaksChannel("no_such_spell"), nil)
+        assert_eq(TD.BreaksChannel(nil), nil)
+        assert_eq(TD.BreaksChannel(5), nil)
+    end)
+    it("lib/channel_gate is unchanged: it still counts its own tags (Lion: Earth Spike is not one of them)", function()
+        local CG = require("lib.channel_gate")
+        local b = CG.Breakers({ "lion_impale", "lion_voodoo", "lion_mana_drain", "lion_finger_of_death" }, AD, TD)
+        local names = {}
+        for _, r in ipairs(b or {}) do names[r.ability] = true end
+        assert_true(names.lion_voodoo == true, "Hex is a gate breaker")
+        assert_true(names.lion_impale == nil, "Earth Spike is still missing from the gate (T3)")
+    end)
+end)
+
+describe("lib/threat_data - unfiled threat rows, T1 batch 1: the informational rows, first 15 (ledger L-020)", function()
+    local TD = require("lib.threat_data")
+    local CAT = {
+        ["modifier_beastmaster_axe_stack_counter"] = "kiting_slow",
+        ["modifier_dazzle_innate_weave_armor"] = "kiting_slow",
+        ["modifier_dazzle_innate_weave_armor_counter"] = "kiting_slow",
+        ["modifier_drowranger_wave_of_silence_knockback"] = "kiting_slow",
+        ["modifier_gyrocopter_call_down_slow"] = "kiting_slow",
+        ["modifier_lich_frostnova_slow"] = "kiting_slow",
+        ["modifier_necrolyte_heartstopper_aura_effect"] = "kiting_slow",
+        ["modifier_omniknight_degen_aura_effect"] = "kiting_slow",
+        ["modifier_oracle_fortunes_end_purge"] = "kiting_slow",
+        ["modifier_oracle_purifying_flames"] = "kiting_slow",
+        ["modifier_phantom_assassin_stiflingdagger"] = "kiting_slow",
+        ["modifier_skeleton_king_reincarnate_slow"] = "kiting_slow",
+        ["modifier_skeleton_king_reincarnation_spawn_skeletons"] = "kiting_slow",
+        ["modifier_skywrath_mage_arcane_bolt_lifesteal"] = "kiting_slow",
+        ["modifier_truesight"] = "kiting_slow",
+    }
+    local SEV = {
+        ["modifier_beastmaster_axe_stack_counter"] = "low",
+        ["modifier_dazzle_innate_weave_armor"] = "low",
+        ["modifier_dazzle_innate_weave_armor_counter"] = "low",
+        ["modifier_drowranger_wave_of_silence_knockback"] = "low",
+        ["modifier_gyrocopter_call_down_slow"] = "low",
+        ["modifier_lich_frostnova_slow"] = "low",
+        ["modifier_necrolyte_heartstopper_aura_effect"] = "low",
+        ["modifier_omniknight_degen_aura_effect"] = "low",
+        ["modifier_oracle_fortunes_end_purge"] = "low",
+        ["modifier_oracle_purifying_flames"] = "low",
+        ["modifier_phantom_assassin_stiflingdagger"] = "low",
+        ["modifier_skeleton_king_reincarnate_slow"] = "low",
+        ["modifier_skeleton_king_reincarnation_spawn_skeletons"] = "low",
+        ["modifier_skywrath_mage_arcane_bolt_lifesteal"] = "low",
+        ["modifier_truesight"] = "low",
+    }
+    local PROF = { "modifier_beastmaster_axe_stack_counter", "modifier_drowranger_wave_of_silence_knockback", "modifier_lich_frostnova_slow", "modifier_omniknight_degen_aura_effect" }
+    local NOPROF = { "modifier_dazzle_innate_weave_armor", "modifier_dazzle_innate_weave_armor_counter", "modifier_skywrath_mage_arcane_bolt_lifesteal", "modifier_truesight" }
+    local function kept(m)
+        local out = {}
+        for _, s in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(s, m) then out[#out + 1] = s end
+        end
+        return table.concat(out, ",")
+    end
+    it("each row has its category (read with CategoryOrNil: the default answers nothing)", function()
+        for m, c in pairs(CAT) do
+            assert_true(TD.THREATS_ON_SELF[m] ~= nil, m .. " in THREATS_ON_SELF")
+            assert_eq(TD.CategoryOrNil(m), c, m)
+        end
+    end)
+    it("each row has its severity in THREAT_SEVERITY itself (SeverityOf's default is medium)", function()
+        for m, s in pairs(SEV) do assert_eq(TD.THREAT_SEVERITY[m], s, m) end
+    end)
+    it("each new profile derives counters; the rows named without one have none", function()
+        for _, m in ipairs(PROF) do
+            assert_true(TD.THREAT_PROFILE[m] ~= nil, m .. " profile")
+            assert_true(type(TD.THREAT_COUNTER[m]) == "table" and #TD.THREAT_COUNTER[m] > 0, m .. " counters")
+        end
+        for _, m in ipairs(NOPROF) do assert_eq(TD.THREAT_PROFILE[m], nil, m) end
+    end)
+    it("every category has a chain, or is kiting_slow (the lib's no-chain class), and the chain keeps a save", function()
+        for m, c in pairs(CAT) do
+            if c ~= "kiting_slow" then
+                assert_true(TD.CATEGORY_CHAINS[c] ~= nil, m .. " category " .. c)
+                assert_true(kept(m) ~= "", m .. " keeps no save of its chain after its counters")
+            end
+        end
+    end)
+    it("a landed slow is not pushed away; an aura is walked out of or blocked, not dispelled", function()
+        assert_false(TD.SaveCounters("item_force_staff", "modifier_lich_frostnova_slow"), "Force vs a landed slow")
+        assert_true(TD.SaveCounters("item_manta", "modifier_lich_frostnova_slow"), "Manta dispels the slow")
+        assert_true(TD.SaveCounters("item_black_king_bar", "modifier_omniknight_degen_aura_effect"), "BKB vs the aura")
+        assert_false(TD.SaveCounters("item_manta", "modifier_omniknight_degen_aura_effect"), "the aura puts it back")
+        assert_true(TD.SaveCounters("item_force_staff", "modifier_drowranger_wave_of_silence_knockback"), "sidestep the wave")
+        assert_false(TD.SaveCounters("item_force_staff", "modifier_beastmaster_axe_stack_counter"), "the axes have hit")
+    end)
+    it("Call Down's animation threat is low now: BKB pays the low-severity penalty", function()
+        assert_eq(TD.SeverityOf("modifier_gyrocopter_call_down_slow"), "low")
+        assert_eq(TD.SaveReservePenalty("item_black_king_bar", "modifier_gyrocopter_call_down_slow"), -25)
+    end)
+    it("every row of the batch stays informational (no save field changed)", function()
+        for m in pairs(CAT) do assert_eq(TD.THREATS_ON_SELF[m].save, "informational", m) end
+    end)
+end)
+
+describe("lib/threat_data - unfiled threat rows, T1 batch 2: four informational rows, Power Cogs, Techies, Torrent's severity (ledger L-021)", function()
+    local TD = require("lib.threat_data")
+    local CAT = {
+        ["modifier_vengefulspirit_retribution_tracker"] = "kiting_slow",
+        ["modifier_viper_corrosive_skin_slow"] = "kiting_slow",
+        ["modifier_viper_nethertoxin"] = "kiting_slow",
+        ["modifier_zuus_static_field_slow"] = "kiting_slow",
+        ["modifier_rattletrap_cog_marker"] = "trap",
+        ["modifier_rattletrap_cog_push"] = "trap",
+        ["modifier_techies_land_mine_burn"] = "kiting_slow",
+        ["modifier_techies_mutually_assured_destruction"] = "delayed_aoe",
+        ["modifier_techies_sticky_bomb_slow"] = "targeted_disable",
+    }
+    local SEV = {
+        ["modifier_vengefulspirit_retribution_tracker"] = "low",
+        ["modifier_viper_corrosive_skin_slow"] = "low",
+        ["modifier_viper_nethertoxin"] = "low",
+        ["modifier_zuus_static_field_slow"] = "low",
+        ["modifier_kunkka_torrent_stun"] = "medium",
+    }
+    local PROF = { "modifier_rattletrap_cog_marker", "modifier_rattletrap_cog_push", "modifier_techies_land_mine_burn", "modifier_techies_mutually_assured_destruction", "modifier_techies_sticky_bomb_slow" }
+    local NOPROF = { "modifier_zuus_static_field_slow", "modifier_techies_minefield_sign_scepter_aura" }
+    local function kept(m)
+        local out = {}
+        for _, s in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(s, m) then out[#out + 1] = s end
+        end
+        return table.concat(out, ",")
+    end
+    it("each row has its category (read with CategoryOrNil: the default answers nothing)", function()
+        for m, c in pairs(CAT) do
+            assert_true(TD.THREATS_ON_SELF[m] ~= nil, m .. " in THREATS_ON_SELF")
+            assert_eq(TD.CategoryOrNil(m), c, m)
+        end
+    end)
+    it("each row has its severity in THREAT_SEVERITY itself (SeverityOf's default is medium)", function()
+        for m, s in pairs(SEV) do assert_eq(TD.THREAT_SEVERITY[m], s, m) end
+    end)
+    it("each new profile derives counters; the rows named without one have none", function()
+        for _, m in ipairs(PROF) do
+            assert_true(TD.THREAT_PROFILE[m] ~= nil, m .. " profile")
+            assert_true(type(TD.THREAT_COUNTER[m]) == "table" and #TD.THREAT_COUNTER[m] > 0, m .. " counters")
+        end
+        for _, m in ipairs(NOPROF) do assert_eq(TD.THREAT_PROFILE[m], nil, m) end
+    end)
+    it("every category has a chain, or is kiting_slow (the lib's no-chain class), and the chain keeps a save", function()
+        for m, c in pairs(CAT) do
+            if c ~= "kiting_slow" then
+                assert_true(TD.CATEGORY_CHAINS[c] ~= nil, m .. " category " .. c)
+                assert_true(kept(m) ~= "", m .. " keeps no save of its chain after its counters")
+            end
+        end
+    end)
+    it("Power Cogs: pushed or Blinked out, a cyclone buys time, BKB does nothing (the cogs pierce)", function()
+        for _, m in ipairs({ "modifier_rattletrap_cog_marker", "modifier_rattletrap_cog_push" }) do
+            assert_true(TD.SaveCounters("item_force_staff", m), m .. " Force")
+            assert_true(TD.SaveCounters("item_blink", m), m .. " Blink")
+            assert_true(TD.SaveCounters("item_cyclone", m), m .. " Eul's")
+            assert_false(TD.SaveCounters("item_black_king_bar", m), m .. " BKB")
+            assert_eq(TD.THREAT_SEVERITY[m], "medium", m .. " severity unchanged")
+        end
+    end)
+    it("Techies: a stuck bomb is dispelled, not pushed; a mine's burn is not pushed; M.A.D. is stepped out of", function()
+        assert_true(TD.SaveCounters("item_manta", "modifier_techies_sticky_bomb_slow"))
+        assert_false(TD.SaveCounters("item_force_staff", "modifier_techies_sticky_bomb_slow"))
+        assert_false(TD.SaveCounters("item_force_staff", "modifier_techies_land_mine_burn"))
+        assert_true(TD.SaveCounters("item_black_king_bar", "modifier_techies_land_mine_burn"))
+        assert_true(TD.SaveCounters("item_force_staff", "modifier_techies_mutually_assured_destruction"))
+        for _, m in ipairs({ "modifier_techies_sticky_bomb_slow", "modifier_techies_land_mine_burn",
+                             "modifier_techies_mutually_assured_destruction" }) do
+            assert_eq(TD.THREAT_SEVERITY[m], "low", m .. " severity unchanged")
+        end
+    end)
+    it("the Aghanim's Minefield Sign stays unfiled on purpose: its own list resolves first", function()
+        local m = "modifier_techies_minefield_sign_scepter_aura"
+        assert_eq(TD.CategoryOrNil(m), nil)
+        assert_eq(TD.THREAT_PROFILE[m], nil)
+        assert_eq(TD.RecommendedSaves(m)[1], "item_blink")
+        assert_eq(TD.THREAT_SEVERITY[m], "medium")
+    end)
+end)
+
+describe("lib/threat_data - unfiled threat rows, T1 batch 3: rows the brains dispatch when they land (ledger L-022)", function()
+    local TD = require("lib.threat_data")
+    local CAT = {
+        ["modifier_deathprophet_silence_debuff"] = "targeted_disable",
+        ["modifier_drow_ranger_frost_arrows_slow"] = "kiting_slow",
+        ["modifier_drowranger_wave_of_silence"] = "targeted_disable",
+        ["modifier_earthshaker_fissure_stun"] = "line_projectile",
+        ["modifier_oracle_fortunes_end_channel_target"] = "targeted_disable",
+        ["modifier_viper_nethertoxin_mute"] = "delayed_aoe",
+        ["modifier_viper_poison_attack_slow"] = "kiting_slow",
+    }
+    local SEV = {
+        ["modifier_deathprophet_silence_debuff"] = "low",
+        ["modifier_drow_ranger_frost_arrows_slow"] = "low",
+        ["modifier_drowranger_wave_of_silence"] = "low",
+        ["modifier_earthshaker_fissure_stun"] = "medium",
+        ["modifier_oracle_fortunes_end_channel_target"] = "medium",
+        ["modifier_viper_nethertoxin_mute"] = "low",
+        ["modifier_viper_poison_attack_slow"] = "low",
+    }
+    local PROF = { "modifier_deathprophet_silence_debuff", "modifier_drowranger_wave_of_silence" }
+    local NOPROF = {  }
+    local function kept(m)
+        local out = {}
+        for _, s in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(s, m) then out[#out + 1] = s end
+        end
+        return table.concat(out, ",")
+    end
+    it("each row has its category (read with CategoryOrNil: the default answers nothing)", function()
+        for m, c in pairs(CAT) do
+            assert_true(TD.THREATS_ON_SELF[m] ~= nil, m .. " in THREATS_ON_SELF")
+            assert_eq(TD.CategoryOrNil(m), c, m)
+        end
+    end)
+    it("each row has its severity in THREAT_SEVERITY itself (SeverityOf's default is medium)", function()
+        for m, s in pairs(SEV) do assert_eq(TD.THREAT_SEVERITY[m], s, m) end
+    end)
+    it("each new profile derives counters; the rows named without one have none", function()
+        for _, m in ipairs(PROF) do
+            assert_true(TD.THREAT_PROFILE[m] ~= nil, m .. " profile")
+            assert_true(type(TD.THREAT_COUNTER[m]) == "table" and #TD.THREAT_COUNTER[m] > 0, m .. " counters")
+        end
+        for _, m in ipairs(NOPROF) do assert_eq(TD.THREAT_PROFILE[m], nil, m) end
+    end)
+    it("every category has a chain, or is kiting_slow (the lib's no-chain class), and the chain keeps a save", function()
+        for m, c in pairs(CAT) do
+            if c ~= "kiting_slow" then
+                assert_true(TD.CATEGORY_CHAINS[c] ~= nil, m .. " category " .. c)
+                assert_true(kept(m) ~= "", m .. " keeps no save of its chain after its counters")
+            end
+        end
+    end)
+    it("a landed silence is dispelled (Manta, BKB's dispel), not pushed away; as Death Prophet's legacy key", function()
+        for _, m in ipairs({ "modifier_deathprophet_silence_debuff", "modifier_drowranger_wave_of_silence" }) do
+            assert_true(TD.SaveCounters("item_manta", m), m .. " Manta")
+            assert_true(TD.SaveCounters("item_black_king_bar", m), m .. " BKB")
+            assert_false(TD.SaveCounters("item_force_staff", m), m .. " Force")
+            assert_eq(TD.CategoryOf(m), TD.CategoryOf("modifier_death_prophet_silence"), m)
+            assert_eq(TD.SeverityOf(m), TD.SeverityOf("modifier_death_prophet_silence"), m)
+        end
+    end)
+    it("Fortune's End is a targeted disable, not channel_on_self (breaking his channel fires the bolt)", function()
+        local m = "modifier_oracle_fortunes_end_channel_target"
+        local k = kept(m)
+        assert_true(k:find("item_cyclone", 1, true) ~= nil and k:find("item_manta", 1, true) ~= nil, k)
+        assert_true(k:find("item_force_staff", 1, true) == nil, k)
+    end)
+    it("Nethertoxin's mute: out of the zone first (Pike heads the kept chain), BKB still counts", function()
+        local m = "modifier_viper_nethertoxin_mute"
+        assert_eq((kept(m):match("^[^,]+")), "item_hurricane_pike")
+        assert_true(TD.SaveCounters("item_black_king_bar", m))
+        assert_false(TD.SaveCounters("item_cyclone", m), "the zone outlasts a cyclone")
+    end)
+end)
+
+describe("lib/threat_data - unfiled threat rows, T1 batch 4: the E3c sweep rows, first 11 (ledger L-023)", function()
+    local TD = require("lib.threat_data")
+    local CAT = {
+        ["modifier_antimage_mana_void"] = "targeted_burst",
+        ["modifier_batrider_flamebreak"] = "delayed_aoe",
+        ["modifier_bounty_hunter_wind_walk"] = "physical_chase",
+        ["modifier_centaur_hoof_stomp"] = "delayed_aoe",
+        ["modifier_dawnbreaker_fire_wreath"] = "delayed_aoe",
+        ["modifier_drow_ranger_wave_of_silence"] = "targeted_disable",
+        ["modifier_earthshaker_fissure"] = "line_projectile",
+        ["modifier_elder_titan_echo_stomp"] = "delayed_aoe",
+        ["modifier_huskar_inner_fire"] = "delayed_aoe",
+        ["modifier_invoker_deafening_blast"] = "line_projectile",
+        ["modifier_kez_shodo_sai"] = "physical_chase",
+    }
+    local SEV = {
+        ["modifier_antimage_mana_void"] = "high",
+        ["modifier_batrider_flamebreak"] = "medium",
+        ["modifier_bounty_hunter_wind_walk"] = "medium",
+        ["modifier_centaur_hoof_stomp"] = "medium",
+        ["modifier_dawnbreaker_fire_wreath"] = "medium",
+        ["modifier_drow_ranger_wave_of_silence"] = "low",
+        ["modifier_earthshaker_fissure"] = "medium",
+        ["modifier_elder_titan_echo_stomp"] = "medium",
+        ["modifier_huskar_inner_fire"] = "low",
+        ["modifier_invoker_deafening_blast"] = "medium",
+        ["modifier_kez_shodo_sai"] = "medium",
+    }
+    local PROF = { "modifier_antimage_mana_void", "modifier_batrider_flamebreak", "modifier_bounty_hunter_wind_walk", "modifier_centaur_hoof_stomp", "modifier_dawnbreaker_fire_wreath", "modifier_drow_ranger_wave_of_silence", "modifier_earthshaker_fissure", "modifier_elder_titan_echo_stomp", "modifier_huskar_inner_fire", "modifier_invoker_deafening_blast", "modifier_kez_shodo_sai" }
+    local NOPROF = {  }
+    local function kept(m)
+        local out = {}
+        for _, s in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(s, m) then out[#out + 1] = s end
+        end
+        return table.concat(out, ",")
+    end
+    it("each row has its category (read with CategoryOrNil: the default answers nothing)", function()
+        for m, c in pairs(CAT) do
+            assert_true(TD.THREATS_ON_SELF[m] ~= nil, m .. " in THREATS_ON_SELF")
+            assert_eq(TD.CategoryOrNil(m), c, m)
+        end
+    end)
+    it("each row has its severity in THREAT_SEVERITY itself (SeverityOf's default is medium)", function()
+        for m, s in pairs(SEV) do assert_eq(TD.THREAT_SEVERITY[m], s, m) end
+    end)
+    it("each new profile derives counters; the rows named without one have none", function()
+        for _, m in ipairs(PROF) do
+            assert_true(TD.THREAT_PROFILE[m] ~= nil, m .. " profile")
+            assert_true(type(TD.THREAT_COUNTER[m]) == "table" and #TD.THREAT_COUNTER[m] > 0, m .. " counters")
+        end
+        for _, m in ipairs(NOPROF) do assert_eq(TD.THREAT_PROFILE[m], nil, m) end
+    end)
+    it("every category has a chain, or is kiting_slow (the lib's no-chain class), and the chain keeps a save", function()
+        for m, c in pairs(CAT) do
+            if c ~= "kiting_slow" then
+                assert_true(TD.CATEGORY_CHAINS[c] ~= nil, m .. " category " .. c)
+                assert_true(kept(m) ~= "", m .. " keeps no save of its chain after its counters")
+            end
+        end
+    end)
+    it("Echo Stomp: out of 475 or spell immune; Glimmer does not stop a sleep", function()
+        local m = "modifier_elder_titan_echo_stomp"
+        assert_true(TD.SaveCounters("item_force_staff", m))
+        assert_true(TD.SaveCounters("item_black_king_bar", m))
+        assert_false(TD.SaveCounters("item_glimmer_cape", m))
+    end)
+    it("BKB does not stop Starbreaker or Kez's strike; the physical answers count against a hunter's hit", function()
+        assert_false(TD.SaveCounters("item_black_king_bar", "modifier_dawnbreaker_fire_wreath"))
+        assert_false(TD.SaveCounters("item_black_king_bar", "modifier_kez_shodo_sai"))
+        assert_true(TD.SaveCounters("item_ghost", "modifier_bounty_hunter_wind_walk"))
+        assert_true(TD.SaveCounters("item_glimmer_cape", "modifier_bounty_hunter_wind_walk"))
+    end)
+    it("no new profile marks a hero's kit lethal through AbilityToCanonical (hero_value's kill threat unchanged)", function()
+        for m in pairs(CAT) do
+            local p = TD.THREAT_PROFILE[m]
+            if p and p.severity == "lethal" then
+                for ab, x in pairs(TD.ABILITY_TO_THREAT) do
+                    assert_true(TD.CanonicalMod(x) ~= m, m .. " is reached from " .. ab)
+                end
+            end
+        end
+    end)
+end)
+
+describe("lib/threat_data - unfiled threat rows, T1 batch 5: the E3c sweep rows, last 10 (ledger L-024)", function()
+    local TD = require("lib.threat_data")
+    local CAT = {
+        ["modifier_kunkka_ghostship"] = "delayed_aoe",
+        ["modifier_luna_lucent_beam"] = "targeted_burst",
+        ["modifier_monkey_king_boundless_strike"] = "line_projectile",
+        ["modifier_monkey_king_boundless_strike_stun"] = "line_projectile",
+        ["modifier_primal_beast_rock_throw"] = "delayed_aoe",
+        ["modifier_queenofpain_sonic_wave"] = "line_projectile",
+        ["modifier_skeleton_king_hellfire_blast"] = "targeted_disable",
+        ["modifier_snapfire_firesnap_cookie"] = "delayed_aoe",
+        ["modifier_visage_stone_form_self_cast"] = "delayed_aoe",
+        ["modifier_warlock_rain_of_chaos"] = "delayed_aoe",
+    }
+    local SEV = {
+        ["modifier_kunkka_ghostship"] = "medium",
+        ["modifier_luna_lucent_beam"] = "medium",
+        ["modifier_monkey_king_boundless_strike"] = "medium",
+        ["modifier_monkey_king_boundless_strike_stun"] = "medium",
+        ["modifier_primal_beast_rock_throw"] = "medium",
+        ["modifier_queenofpain_sonic_wave"] = "high",
+        ["modifier_skeleton_king_hellfire_blast"] = "medium",
+        ["modifier_snapfire_firesnap_cookie"] = "medium",
+        ["modifier_visage_stone_form_self_cast"] = "medium",
+        ["modifier_warlock_rain_of_chaos"] = "medium",
+    }
+    local PROF = { "modifier_kunkka_ghostship", "modifier_luna_lucent_beam", "modifier_monkey_king_boundless_strike", "modifier_monkey_king_boundless_strike_stun", "modifier_primal_beast_rock_throw", "modifier_queenofpain_sonic_wave", "modifier_skeleton_king_hellfire_blast", "modifier_snapfire_firesnap_cookie", "modifier_visage_stone_form_self_cast", "modifier_warlock_rain_of_chaos" }
+    local NOPROF = {  }
+    local function kept(m)
+        local out = {}
+        for _, s in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(s, m) then out[#out + 1] = s end
+        end
+        return table.concat(out, ",")
+    end
+    it("each row has its category (read with CategoryOrNil: the default answers nothing)", function()
+        for m, c in pairs(CAT) do
+            assert_true(TD.THREATS_ON_SELF[m] ~= nil, m .. " in THREATS_ON_SELF")
+            assert_eq(TD.CategoryOrNil(m), c, m)
+        end
+    end)
+    it("each row has its severity in THREAT_SEVERITY itself (SeverityOf's default is medium)", function()
+        for m, s in pairs(SEV) do assert_eq(TD.THREAT_SEVERITY[m], s, m) end
+    end)
+    it("each new profile derives counters; the rows named without one have none", function()
+        for _, m in ipairs(PROF) do
+            assert_true(TD.THREAT_PROFILE[m] ~= nil, m .. " profile")
+            assert_true(type(TD.THREAT_COUNTER[m]) == "table" and #TD.THREAT_COUNTER[m] > 0, m .. " counters")
+        end
+        for _, m in ipairs(NOPROF) do assert_eq(TD.THREAT_PROFILE[m], nil, m) end
+    end)
+    it("every category has a chain, or is kiting_slow (the lib's no-chain class), and the chain keeps a save", function()
+        for m, c in pairs(CAT) do
+            if c ~= "kiting_slow" then
+                assert_true(TD.CATEGORY_CHAINS[c] ~= nil, m .. " category " .. c)
+                assert_true(kept(m) ~= "", m .. " keeps no save of its chain after its counters")
+            end
+        end
+    end)
+    it("Sonic Wave: high; BKB and Lotus do nothing, a sidestep or a cyclone does", function()
+        local m = "modifier_queenofpain_sonic_wave"
+        assert_eq(TD.SeverityOf(m), "high")
+        assert_false(TD.SaveCounters("item_black_king_bar", m))
+        assert_false(TD.SaveCounters("item_lotus_orb", m))
+        assert_true(TD.SaveCounters("item_force_staff", m))
+        assert_true(TD.SaveCounters("item_cyclone", m))
+    end)
+    it("Hellfire Blast as Storm Bolt: Lotus reflects it, a dispel does not stop it in flight", function()
+        local m = "modifier_skeleton_king_hellfire_blast"
+        assert_true(TD.SaveCounters("item_lotus_orb", m))
+        assert_true(TD.SaveCounters("item_cyclone", m))
+        assert_false(TD.SaveCounters("item_manta", m))
+    end)
+    it("spell immunity stops the physical stuns that do not pierce, not Chaotic Offering", function()
+        assert_true(TD.SaveCounters("item_black_king_bar", "modifier_monkey_king_boundless_strike"))
+        assert_true(TD.SaveCounters("item_black_king_bar", "modifier_primal_beast_rock_throw"))
+        assert_false(TD.SaveCounters("item_black_king_bar", "modifier_warlock_rain_of_chaos"))
+    end)
+    it("no row of THREATS_ON_SELF is left without a category, a severity or a profile except those named", function()
+        local named = {
+            modifier_techies_minefield_sign_scepter_aura = "cat,prof",
+            modifier_dazzle_innate_weave_armor = "prof", modifier_dazzle_innate_weave_armor_counter = "prof",
+            modifier_skywrath_mage_arcane_bolt_lifesteal = "prof", modifier_truesight = "prof",
+            modifier_zuus_static_field_slow = "prof",
+        }
+        for m in pairs(TD.THREATS_ON_SELF) do
+            local miss = {}
+            if not TD.THREAT_CATEGORY[m] then miss[#miss + 1] = "cat" end
+            if not TD.THREAT_PROFILE[m] then miss[#miss + 1] = "prof" end
+            if #miss > 0 then assert_eq(table.concat(miss, ","), named[m], m) end
+            assert_true(TD.THREAT_SEVERITY[m] ~= nil, m .. " has no severity")
+        end
+    end)
+end)
+
+describe("lib/escape - towers in the danger score (ledger L-026)", function()
+    local Escape = require("lib.escape")
+    -- A Vector with the methods DangerAtPos and PickDir use; set only inside world().
+    local V = {}
+    V.__index = V
+    local function vec(x, y, z) return setmetatable({ x = x, y = y, z = z or 0 }, V) end
+    V.__add = function(a, b) return vec(a.x + b.x, a.y + b.y, a.z + b.z) end
+    V.__sub = function(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+    V.__mul = function(a, k) return vec(a.x * k, a.y * k, a.z * k) end
+    function V:Distance2D(o) return math.sqrt((self.x - o.x) ^ 2 + (self.y - o.y) ^ 2) end
+    function V:DistanceSqr2D(o) return (self.x - o.x) ^ 2 + (self.y - o.y) ^ 2 end
+    function V:Length2DSqr() return self.x ^ 2 + self.y ^ 2 end
+    function V:Normalized()
+        local l = math.sqrt(self.x ^ 2 + self.y ^ 2)
+        return vec(self.x / l, self.y / l, 0)
+    end
+    -- One small world per test: enemy heroes and towers are { pos = vec, dead = bool }.
+    local function world(heroes, towers, fn, no_towers_api)
+        local saved = { Vector = Vector, Heroes = Heroes, HIR = Heroes and Heroes.InRadius,
+                        Towers = Towers, GridNav = GridNav, TT = Enum.TeamType,
+                        GTN = Entity.GetTeamNum, IA = Entity.IsAlive, FRA = NPC.FindRotationAngle }
+        local function within(list, pos, r)
+            local out = {}
+            for _, u in ipairs(list) do
+                if pos:Distance2D(u.pos) <= r then out[#out + 1] = u end
+            end
+            return out
+        end
+        Vector = vec
+        Heroes = Heroes or {}
+        Heroes.InRadius = function(pos, r) return within(heroes, pos, r) end
+        if no_towers_api then Towers = nil
+        else Towers = { InRadius = function(pos, r) return within(towers, pos, r) end } end
+        GridNav = { IsTraversableFromTo = function() return true end }
+        Enum.TeamType = Enum.TeamType or { TEAM_ENEMY = 2 }
+        Entity.GetTeamNum = function() return 2 end
+        Entity.IsAlive = function(e) return not (e and e.dead) end
+        local ok, err = pcall(fn)
+        if saved.Heroes then saved.Heroes.InRadius = saved.HIR end
+        Vector, Heroes, Towers, GridNav = saved.Vector, saved.Heroes, saved.Towers, saved.GridNav
+        Enum.TeamType = saved.TT
+        Entity.GetTeamNum, Entity.IsAlive, NPC.FindRotationAngle = saved.GTN, saved.IA, saved.FRA
+        if not ok then error(err, 0) end
+    end
+    local me = { pos = vec(0, 0) }
+    local function near(a, b) return math.abs(a - b) < 1e-6 end
+
+    it("DangerAtPos is unchanged: a tower on the spot adds nothing there", function()
+        world({}, { { pos = vec(100, 0) } }, function()
+            assert_eq(Escape.DangerAtPos(me, vec(0, 0)), 0, "DangerAtPos")
+        end)
+    end)
+    it("a live enemy tower in reach adds 30; the term fades to 0 over the 150 past 850", function()
+        world({}, { { pos = vec(0, 0) } }, function()
+            assert_eq(Escape.DangerAtPosTowers(me, vec(500, 0)), 30, "in reach")
+            assert_eq(Escape.DangerAtPosTowers(me, vec(850, 0)), 30, "at the edge")
+            assert_true(near(Escape.DangerAtPosTowers(me, vec(925, 0)), 15), "half way through the fade")
+            assert_eq(Escape.DangerAtPosTowers(me, vec(1000, 0)), 0, "past the fade")
+        end)
+    end)
+    it("heroes still count; a dead tower or a missing Towers API adds nothing", function()
+        local hero = { pos = vec(700, 0) }   -- (1 - 700 / 1400) * 30 = 15 (no forward vector: no turn factor)
+        world({ hero }, { { pos = vec(0, 0), dead = true } }, function()
+            assert_eq(Escape.DangerAtPos(me, vec(0, 0)), 15, "the hero")
+            assert_eq(Escape.DangerAtPosTowers(me, vec(0, 0)), 15, "a dead tower adds nothing")
+        end)
+        world({ hero }, { { pos = vec(0, 0) } }, function()
+            assert_eq(Escape.DangerAtPosTowers(me, vec(0, 0)), 45, "the hero and the tower")
+        end)
+        world({ hero }, { { pos = vec(0, 0) } }, function()
+            assert_eq(Escape.DangerAtPosTowers(me, vec(0, 0)), 15, "no Towers API: equals DangerAtPos")
+        end, true)
+    end)
+    it("options change the reach, the fade and the weight", function()
+        world({}, { { pos = vec(0, 0) } }, function()
+            assert_eq(Escape.DangerAtPosTowers(me, vec(600, 0),
+                { tower_reach = 500, tower_fade = 200, tower_weight = 10 }), 5, "half way")
+        end)
+    end)
+    -- She stands at (0, 0), the threat at (300, 0). A push of 600 straight away lands at (-600, 0).
+    -- An enemy tower at (-1100, 0) covers that spot and the two 35-degree ones; -65 degrees lands at
+    -- about (-254, 544), 1006 from the tower.
+    it("PickDir and ComputeSafeDest turn away from the tower with the new score, straight away without it", function()
+        local caster = { pos = vec(300, 0) }
+        world({}, { { pos = vec(-1100, 0) } }, function()
+            local _, plain = Escape.PickDir(me, me.pos, vec(1, 0), 600, caster)
+            assert_true(near(plain.x, -600) and near(plain.y, 0), "straight away without the tower score")
+            local _, land = Escape.PickDir(me, me.pos, vec(1, 0), 600, caster, nil, Escape.DangerAtPosTowers)
+            assert_true(land:Distance2D(vec(-1100, 0)) >= 1000,
+                "lands out of the tower's reach, got " .. land.x .. "," .. land.y)
+            assert_true(near(land.x, -600 * math.cos(math.rad(65))), "the -65 degree landing")
+            local _, land2 = Escape.ComputeSafeDest(me, caster, 600, nil, Escape.DangerAtPosTowers)
+            assert_true(near(land2.x, land.x) and near(land2.y, land.y), "ComputeSafeDest hands it to PickDir")
+            local _, land3 = Escape.ComputeSafeDest(me, caster, 600)
+            assert_true(near(land3.x, -600), "ComputeSafeDest without it: straight away")
+        end)
+    end)
+    it("TrySelfPush reads cfg.danger_fn: the turn order points at the chosen landing", function()
+        local caster = { pos = vec(300, 0) }
+        world({}, { { pos = vec(-1100, 0) } }, function()
+            NPC.FindRotationAngle = function() return math.pi end   -- she faces the threat: a turn first
+            local moves = {}
+            local cfg = {
+                safe_issue = function(spec) moves[#moves + 1] = spec.position; return true end,
+                issue_item_self = function() return true end,
+                now = function() return 0 end, hero_key = "test",
+            }
+            Escape.TrySelfPush(me, "t", {}, "item_force_staff", 600, caster, cfg)
+            assert_true(near(moves[1].x, -400) and near(moves[1].y, 0), "without danger_fn: straight away")
+            cfg.danger_fn = Escape.DangerAtPosTowers
+            Escape.TrySelfPush(me, "t", {}, "item_force_staff", 600, caster, cfg)
+            assert_true(moves[2].y > 300,
+                "with danger_fn: away from the tower, got " .. moves[2].x .. "," .. moves[2].y)
+        end)
+    end)
+end)
+
+describe("lib/ally_saves - saves cast on an ally, from Lina's ally code (ledger L-027)", function()
+    local AllySaves = require("lib.ally_saves")
+    local Defense = require("lib.defense")
+    local function join(t) return table.concat(t or {}, ",") end
+    -- One small world per test: heroes are { pos = {x, y}, team = n, hp, mhp, dead, illusion }.
+    local function world(heroes, fn)
+        local saved = { Heroes = Heroes, TT = Enum.TeamType, GH = Entity.GetHealth, GMH = Entity.GetMaxHealth,
+                        GTN = Entity.GetTeamNum, IA = Entity.IsAlive, II = NPC.IsIllusion,
+                        GCR = Ability.GetCastRange, IR = Ability.IsReady, IC = Ability.IsCastable,
+                        CRB = NPC.GetCastRangeBonus }
+        Heroes = { InRadius = function(pos, r, team, tt)
+            local out = {}
+            for _, u in ipairs(heroes) do
+                local dx, dy = u.pos.x - pos.x, u.pos.y - pos.y
+                local enemy = u.team ~= team
+                if math.sqrt(dx * dx + dy * dy) <= r and ((tt == Enum.TeamType.TEAM_ENEMY) == enemy) then
+                    out[#out + 1] = u
+                end
+            end
+            return out
+        end }
+        Enum.TeamType = { TEAM_ENEMY = 0, TEAM_FRIEND = 1 }
+        Entity.GetHealth = function(e) return e.hp or 1000 end
+        Entity.GetMaxHealth = function(e) return e.mhp or 1000 end
+        Entity.GetTeamNum = function(e) return e.team end
+        Entity.IsAlive = function(e) return not (e and e.dead) end
+        NPC.IsIllusion = function(e) return e.illusion == true end
+        Ability.GetCastRange = function(it) return it.range or 0 end
+        Ability.IsReady = function(it) return (it.cd or 0) == 0 end
+        Ability.IsCastable = function() return true end
+        NPC.GetCastRangeBonus = function(h) return h.bonus or 0 end
+        local ok, err = pcall(fn)
+        Heroes, Enum.TeamType = saved.Heroes, saved.TT
+        Entity.GetHealth, Entity.GetMaxHealth, Entity.GetTeamNum = saved.GH, saved.GMH, saved.GTN
+        Entity.IsAlive, NPC.IsIllusion = saved.IA, saved.II
+        Ability.GetCastRange, Ability.IsReady, Ability.IsCastable = saved.GCR, saved.IR, saved.IC
+        NPC.GetCastRangeBonus = saved.CRB
+        if not ok then error(err, 0) end
+    end
+    local function dist(a, b) return math.sqrt((a.pos.x - b.pos.x) ^ 2 + (a.pos.y - b.pos.y) ^ 2) end
+    -- the hero, her items by name, the orders she sends
+    local function kit(me, items)
+        local orders = {}
+        local cfg = {
+            item = function(n) return items[n] end,
+            issue_target = function(intent, it, ally) orders[#orders + 1] = { intent = intent, item = it, ally = ally }; return true end,
+            self_npc = function() return me end,
+            dist_to = function(u) return dist(me, u) end,
+        }
+        return cfg, orders
+    end
+    local T = 100
+    local function dispatcher(logs)
+        return Defense.New {
+            anim_save_overrides = {}, hero_save_overrides = {}, patched_recommended = {},
+            category_chains = {}, default_chain = {}, TD = TD,
+            tlog = function(_, ev, kv) if logs then logs[#logs + 1] = { ev = ev, kv = kv } end end,
+            tlog_level = function() return 0 end,
+            now = function() return T end, reaction_window = 0.1, throttle_state = {},
+            defense_enabled = function() return true end,
+            entity_index = function(e) return e.idx end,
+            canonicalize_mod = TD.CanonicalMod,
+            eta_resolver_default = function() return 1.0 end,
+        }
+    end
+
+    it("Lina's six chains keep her order; the stand-ins follow their item; no name twice", function()
+        assert_eq(join(AllySaves.Chain("close_gap")),
+            "item_glimmer_cape,item_force_staff,item_caduceus,item_hurricane_pike,item_lotus_orb,item_solar_crest,item_pavise")
+        assert_eq(join(AllySaves.Chain("lockdown")),
+            "item_sphere,item_lotus_orb,item_glimmer_cape,item_force_staff,item_caduceus,item_hurricane_pike")
+        assert_eq(join(AllySaves.Chain("targeted_burst")), "item_sphere,item_lotus_orb,item_glimmer_cape")
+        assert_eq(join(AllySaves.Chain("channel_on_self")),
+            "item_force_staff,item_caduceus,item_hurricane_pike,item_lotus_orb", "the Pike once")
+        assert_eq(join(AllySaves.Chain("drain")), "item_force_staff,item_caduceus,item_hurricane_pike")
+        assert_eq(join(AllySaves.Chain("targeted_disable")), join(AllySaves.Chain("lockdown")), "lockdown's chain")
+    end)
+    it("no chain for a category without one, nor for a nil category unless a default is given", function()
+        assert_eq(AllySaves.Chain("kiting_slow"), nil)
+        assert_eq(AllySaves.Chain("reactive"), nil)
+        assert_eq(AllySaves.Chain(nil), nil)
+        assert_eq(join(AllySaves.Chain(nil, { default = AllySaves.DEFAULT_CHAIN })),
+            "item_glimmer_cape,item_lotus_orb,item_force_staff,item_caduceus,item_hurricane_pike")
+        assert_eq(AllySaves.Chain("close_gap", { chains = { close_gap = { "x" } } })[1], "x", "opts.chains")
+    end)
+    it("every item has a body, a range and a short name; the ranges are the 7.42a data's, not Lina's 800 and 425", function()
+        local ID = require("lib.item_data")
+        local n = 0
+        for name, short in pairs(AllySaves.SHORT) do
+            n = n + 1
+            assert_true(short:sub(1, 5) == "ally_", name)
+            local r = ID.ITEMS[name] and ID.ITEMS[name].cast_range
+            if type(r) == "table" then r = r[1] end
+            assert_eq(AllySaves.RANGE[name], r, name .. " range in lib/item_data")
+        end
+        assert_eq(n, 8)
+        assert_eq(AllySaves.RANGE.item_glimmer_cape, 600)
+        assert_eq(AllySaves.RANGE.item_force_staff, 550)
+        assert_eq(AllySaves.RANGE.item_hurricane_pike, 650)
+    end)
+    it("Range: the live cast range first, then lib/item_data, plus her cast range bonus", function()
+        world({}, function()
+            assert_eq(AllySaves.Range("item_glimmer_cape", { range = 700 }, { bonus = 0 }), 700, "live")
+            assert_eq(AllySaves.Range("item_glimmer_cape", { range = 0 }, { bonus = 125 }), 725, "data + bonus")
+            assert_eq(AllySaves.Range("item_sphere", nil, nil), 700, "no handle, no hero")
+        end)
+    end)
+    it("IsEndangered: under 65% health, or two live enemy heroes within 1,100; illusions do not count", function()
+        local ally = { pos = { x = 0, y = 0 }, team = 2, hp = 600, mhp = 1000 }
+        local e1 = { pos = { x = 500, y = 0 }, team = 3 }
+        local e2 = { pos = { x = 0, y = 1000 }, team = 3 }
+        local il = { pos = { x = 300, y = 0 }, team = 3, illusion = true }
+        local far = { pos = { x = 1200, y = 0 }, team = 3 }
+        world({ ally, e1 }, function()
+            local ok, why = AllySaves.IsEndangered(ally)
+            assert_true(ok and why == "hp", "60% health")
+            ally.hp = 700
+            assert_false(AllySaves.IsEndangered(ally), "70% health, one enemy")
+            assert_true(AllySaves.IsEndangered(ally, { hp_frac = 0.75 }), "the number is an option")
+        end)
+        world({ ally, e1, il, far }, function()
+            assert_false(AllySaves.IsEndangered(ally), "an illusion and a hero 1,200 away do not count")
+        end)
+        world({ ally, e1, e2 }, function()
+            local ok, why = AllySaves.IsEndangered(ally)
+            assert_true(ok and why == "focus", "two enemy heroes")
+            e2.dead = true
+            assert_false(AllySaves.IsEndangered(ally), "a dead one does not count")
+            assert_true(AllySaves.IsEndangered(ally, { focus_count = 1 }), "the count is an option")
+            e2.dead = nil
+        end)
+    end)
+    it("Build: owned, ready and in reach; the cast goes on the ally", function()
+        local me = { pos = { x = 0, y = 0 }, team = 2, bonus = 0 }
+        local ally = { pos = { x = 590, y = 0 }, team = 2 }
+        local glim = { range = 600, cd = 0 }
+        world({}, function()
+            local cfg, orders = kit(me, { item_glimmer_cape = glim })
+            local fire = AllySaves.Build(cfg)
+            assert_true(fire.item_glimmer_cape.usable(ally), "590 away, range 600")
+            assert_eq(select(2, fire.item_lotus_orb.usable(ally)), "not_owned")
+            glim.cd = 5
+            assert_eq(select(2, fire.item_glimmer_cape.usable(ally)), "not_ready")
+            glim.cd = 0
+            ally.pos.x = 610
+            assert_eq(select(2, fire.item_glimmer_cape.usable(ally)), "range")
+            assert_true(fire.item_glimmer_cape.fire("save_ally_glimmer", ally))
+            assert_true(orders[1].ally == ally and orders[1].item == glim and orders[1].intent == "save_ally_glimmer")
+        end)
+    end)
+    it("Try: the first usable save of the chain, cast on the ally; on_fired reports it; the ally domain's lock holds a second try", function()
+        local me = { idx = 1, pos = { x = 0, y = 0 }, team = 2 }
+        local ally = { idx = 2, pos = { x = 500, y = 0 }, team = 2, hp = 500, mhp = 1000 }
+        local slark = { idx = 3, pos = { x = 700, y = 0 }, team = 3 }
+        world({ me, ally, slark }, function()
+            local cfg, orders = kit(me, { item_force_staff = { range = 550, cd = 0 }, item_lotus_orb = { range = 900, cd = 0 } })
+            local logs, fired = {}, {}
+            local d = dispatcher(logs)
+            local opts = { fire_map = AllySaves.Build(cfg), category = "close_gap",
+                on_fired = function(intent, short, mod, caster, a, name)
+                    fired[#fired + 1] = short .. ":" .. name; d:MarkFired(caster)
+                end }
+            assert_true(AllySaves.Try(d, ally, "modifier_slark_pounce", slark, opts))
+            assert_eq(#orders, 1)
+            assert_true(orders[1].ally == ally, "on the ally")
+            assert_eq(orders[1].intent, "save_ally_force", "no Glimmer owned: Force Staff, the next of close_gap")
+            assert_eq(fired[1], "ally_force:item_force_staff")
+            T = T + 0.5                                       -- past the reaction window, inside the lock
+            assert_false(AllySaves.Try(d, ally, "modifier_slark_pounce", slark, opts), "the lock holds")
+            local blocked = false
+            for _, l in ipairs(logs) do if l.ev == "dispatch_blocked" and l.kv.domain == "ally" then blocked = true end end
+            assert_true(blocked, "dispatch_blocked domain=ally")
+            assert_true(AllySaves.ReleaseLock(d, ally, "modifier_slark_pounce", slark))
+            assert_true(AllySaves.Try(d, ally, "modifier_slark_pounce", slark, opts), "after ReleaseLock it goes again")
+            assert_eq(#orders, 2)
+            T = T + 5
+        end)
+    end)
+    it("Try: no order for an ally who is not in danger, unless the gate is off; no chain, no order", function()
+        local me = { idx = 1, pos = { x = 0, y = 0 }, team = 2 }
+        local ally = { idx = 4, pos = { x = 300, y = 0 }, team = 2, hp = 900, mhp = 1000 }
+        local lion = { idx = 5, pos = { x = 800, y = 0 }, team = 3 }
+        world({ me, ally, lion }, function()
+            local cfg, orders = kit(me, { item_lotus_orb = { range = 900, cd = 0 } })
+            local logs = {}
+            local d = dispatcher()
+            local opts = { fire_map = AllySaves.Build(cfg), category = "lockdown",
+                tlog = function(_, ev, kv) logs[#logs + 1] = ev .. ":" .. tostring(kv.reason) end }
+            assert_false(AllySaves.Try(d, ally, "modifier_lion_voodoo", lion, opts))
+            assert_eq(logs[1], "ally_save_skip:not_endangered")
+            opts.endangered = false
+            assert_true(AllySaves.Try(d, ally, "modifier_lion_voodoo", lion, opts), "gate off")
+            assert_eq(orders[1].intent, "save_ally_lotus")
+            T = T + 5
+            opts.category = "kiting_slow"
+            assert_false(AllySaves.Try(d, ally, "modifier_x", lion, opts), "no chain for kiting_slow")
+            assert_eq(#orders, 1)
+            T = T + 5
+        end)
+    end)
+    it("Try: Linken's only before the hit; the hero's own rule and a failed fire move the walk on", function()
+        local me = { idx = 1, pos = { x = 0, y = 0 }, team = 2 }
+        local ally = { idx = 6, pos = { x = 300, y = 0 }, team = 2, hp = 400, mhp = 1000 }
+        local zeus = { idx = 7, pos = { x = 900, y = 0 }, team = 3 }
+        world({ me, ally, zeus }, function()
+            local items = { item_sphere = { range = 700, cd = 0 }, item_lotus_orb = { range = 900, cd = 0 },
+                            item_glimmer_cape = { range = 600, cd = 0 } }
+            local cfg, orders = kit(me, items)
+            local logs = {}
+            local fire_map = AllySaves.Build(cfg)
+            local opts = { fire_map = fire_map, category = "targeted_burst", after_hit = true,
+                tlog = function(_, ev, kv) logs[#logs + 1] = ev .. ":" .. tostring(kv.save) .. ":" .. tostring(kv.reason) end }
+            assert_true(AllySaves.Try(dispatcher(), ally, "modifier_x_burst", zeus, opts))
+            assert_eq(orders[1].intent, "save_ally_lotus", "after the hit: Lotus, not Linken's")
+            assert_eq(logs[1], "ally_save_chain_skip:ally_linken:after_hit")
+            T = T + 5
+            opts.after_hit = nil
+            assert_eq(AllySaves.FirstUsable(AllySaves.Chain("targeted_burst"), ally, zeus, opts), "item_sphere")
+            assert_true(AllySaves.Try(dispatcher(), ally, "modifier_x_burst", zeus, opts))
+            assert_eq(orders[2].intent, "save_ally_linken", "before the hit: Linken's first")
+            T = T + 5
+            opts.skip = function(name) if name ~= "item_glimmer_cape" then return "reserved" end end
+            assert_eq(AllySaves.FirstUsable(AllySaves.Chain("targeted_burst"), ally, zeus, opts), "item_glimmer_cape")
+            assert_true(AllySaves.Try(dispatcher(), ally, "modifier_x_burst", zeus, opts))
+            assert_eq(orders[3].intent, "save_ally_glimmer", "the hero's rule skips two")
+            T = T + 5
+            opts.skip = nil
+            fire_map.item_sphere.fire = function() return false end   -- the order did not go out
+            assert_true(AllySaves.Try(dispatcher(), ally, "modifier_x_burst", zeus, opts))
+            assert_eq(orders[4].intent, "save_ally_lotus", "a failed fire: the next one")
+            T = T + 5
+        end)
+    end)
+    it("Try: without on_fired it marks the save fired, so the reaction window holds the next save of any threat", function()
+        local me = { idx = 1, pos = { x = 0, y = 0 }, team = 2 }
+        local ally = { idx = 8, pos = { x = 300, y = 0 }, team = 2, hp = 400, mhp = 1000 }
+        local a = { idx = 9, pos = { x = 600, y = 0 }, team = 3 }
+        local b = { idx = 10, pos = { x = 600, y = 100 }, team = 3 }
+        world({ me, ally, a, b }, function()
+            local cfg, orders = kit(me, { item_glimmer_cape = { range = 600, cd = 0 }, item_lotus_orb = { range = 900, cd = 0 } })
+            local d = dispatcher()
+            local opts = { fire_map = AllySaves.Build(cfg), category = "close_gap" }
+            assert_true(AllySaves.Try(d, ally, "modifier_slark_pounce", a, opts))
+            assert_eq(d.cfg.throttle_state.last_save_t, T, "MarkFired")
+            assert_false(AllySaves.Try(d, ally, "modifier_slark_pounce", b, opts), "inside the reaction window")
+            T = T + 0.2
+            assert_true(AllySaves.Try(d, ally, "modifier_slark_pounce", b, opts), "after it")
+            assert_eq(#orders, 2)
+            T = T + 5
+        end)
+    end)
+end)
+
+describe("lib/anim - IsAimedAt and the entry's range on the event (ledger L-028)", function()
+    local Anim = require("lib.anim")
+    local function world(fn)
+        local saved = { IST = Entity.IsSameTeam, PIR = NPC.IsPositionInRange, FRA = NPC.FindRotationAngle,
+                        GL = Heroes and Heroes.GetLocal, H = Heroes, GUN = NPC.GetUnitName,
+                        GFC = GlobalVars.GetFrameCount, GI = Entity.GetIndex }
+        Entity.IsSameTeam = function(a, b) return a.team == b.team end
+        NPC.IsPositionInRange = function(c, pos, r)
+            return math.sqrt((c.pos.x - pos.x) ^ 2 + (c.pos.y - pos.y) ^ 2) <= r
+        end
+        -- the caster faces +x: the angle to pos, in radians
+        NPC.FindRotationAngle = function(c, pos) return math.atan(pos.y - c.pos.y, pos.x - c.pos.x) end
+        local ok, err = pcall(fn)
+        Entity.IsSameTeam, NPC.IsPositionInRange, NPC.FindRotationAngle = saved.IST, saved.PIR, saved.FRA
+        Heroes = saved.H
+        if Heroes then Heroes.GetLocal = saved.GL end
+        NPC.GetUnitName, GlobalVars.GetFrameCount, Entity.GetIndex = saved.GUN, saved.GFC, saved.GI
+        if not ok then error(err, 0) end
+    end
+    local caster = { team = 3, pos = { x = 0, y = 0 }, idx = 50 }
+    local function at(x, y, team) return { team = team or 2, pos = { x = x, y = y }, idx = 51 } end
+    it("an ally in front within range: aimed, with the angle", function()
+        world(function()
+            local ok, ang = Anim.IsAimedAt(caster, at(800, 0), 1000, false)
+            assert_true(ok)
+            assert_true(math.abs(ang) < 1e-6)
+            local ok2, ang2 = Anim.IsAimedAt(caster, at(800, 400), 1000)
+            assert_true(ok2 and ang2 > 26 and ang2 < 27, "26.6 degrees")
+        end)
+    end)
+    it("beside him, out of range or on his team: not aimed", function()
+        world(function()
+            local ok, ang = Anim.IsAimedAt(caster, at(0, 800), 1000)
+            assert_false(ok)
+            assert_true(math.abs(ang - 90) < 1e-6, "the angle still comes back")
+            assert_false(Anim.IsAimedAt(caster, at(1100, 0), 1000), "out of range")
+            assert_false(Anim.IsAimedAt(caster, at(300, 0, 3), 1000), "his own team")
+            assert_false(Anim.IsAimedAt(caster, caster, 1000), "himself")
+            assert_false(Anim.IsAimedAt(nil, at(300, 0), 1000))
+        end)
+    end)
+    it("the default range is 1,200; an instant-target cast skips the facing test", function()
+        world(function()
+            assert_true(Anim.IsAimedAt(caster, at(1150, 0)), "1,150 with no range given")
+            assert_false(Anim.IsAimedAt(caster, at(1250, 0)), "1,250")
+            local ok, ang = Anim.IsAimedAt(caster, at(0, -500), 600, true)
+            assert_true(ok, "instant: behind him counts")
+            assert_eq(ang, nil, "no angle when the test is skipped")
+        end)
+    end)
+    it("the animation event carries the entry's range and instant_target; target_self is computed as before", function()
+        world(function()
+            local me = { team = 2, pos = { x = 600, y = 0 }, idx = 1 }
+            Heroes = Heroes or {}
+            Heroes.GetLocal = function() return me end
+            NPC.GetUnitName = function(u) return u.name end
+            local fc = 1000
+            GlobalVars.GetFrameCount = function() fc = fc + 1; return fc end
+            Entity.GetIndex = function(e) return e.idx end
+            local u = { name = "npc_dota_hero_l028_test", team = 3, pos = { x = 0, y = 0 }, idx = 52 }
+            Anim.RegisterMap(u.name, {
+                [9001] = { ability = "l028_aimed", role = "l028_role", range = 700 },
+                [9002] = { ability = "l028_instant", role = "l028_role", range = 500, instant_target = true },
+                [9003] = { ability = "l028_plain", role = "l028_role" },
+            })
+            local got = {}
+            Anim.Subscribe("l028_role", function(ev) got[#got + 1] = ev end)
+            Anim.OnUnitAnimation_handler({ unit = u, activity = 9001 })
+            assert_eq(got[1].range, 700)
+            assert_eq(got[1].instant_target, nil)
+            assert_true(got[1].target_self, "she is 600 in front of him, range 700")
+            Anim.OnUnitAnimation_handler({ unit = u, activity = 9002 })
+            assert_eq(got[2].range, 500)
+            assert_eq(got[2].instant_target, true)
+            assert_false(got[2].target_self, "600 is out of 500")
+            Anim.OnUnitAnimation_handler({ unit = u, activity = 9003 })
+            assert_eq(got[3].range, nil, "no range in the entry")
+            assert_true(got[3].target_self, "the default 1,200")
+            assert_eq(got[3].ability_name, "l028_plain")
+        end)
+    end)
+end)
+
+describe("lib/channel_gate - opts.rule reads threat_data's BREAKS_CHANNEL (ledger L-030)", function()
+    local CG = require("lib.channel_gate")
+    local TD = require("lib.threat_data")
+    local AD = require("lib.ability_data")
+    local HD = require("lib.hero_data")
+    local function kit(h) return HD.HEROES["npc_dota_hero_" .. h].abilities end
+    local function rows(list)
+        local t = {}
+        for _, r in ipairs(list or {}) do t[r.ability] = r end
+        return t
+    end
+    local LIST = { rule = "breaks_channel" }
+    it("control: without opts, with {} and with rule roles the answer is today's", function()
+        for _, h in ipairs({ "lion", "pudge", "magnataur", "meepo", "enigma" }) do
+            local a, b, c = CG.Breakers(kit(h), AD, TD), CG.Breakers(kit(h), AD, TD, {}),
+                            CG.Breakers(kit(h), AD, TD, { rule = "roles" })
+            assert_eq(#a, #b, h .. " {}")
+            assert_eq(#a, #c, h .. " roles")
+            for i = 1, #a do
+                assert_eq(a[i].ability, b[i].ability, h)
+                assert_eq(a[i].range, c[i].range, h)
+                assert_eq(b[i].kind, nil, h .. ": no kind without the list")
+            end
+        end
+    end)
+    it("the misses T3 names are found with the list rule", function()
+        local want = { sand_king = "sandking_burrowstrike", magnataur = "magnataur_skewer",
+                       faceless_void = "faceless_void_chronosphere", pudge = "pudge_meat_hook",
+                       enigma = "enigma_black_hole", lion = "lion_impale", luna = "luna_lucent_beam" }
+        for h, ab in pairs(want) do
+            local r = rows(CG.Breakers(kit(h), AD, TD, LIST))[ab]
+            assert_true(r ~= nil, ab .. " is a breaker with the list")
+            assert_eq(r.kind, TD.BreaksChannel(ab), ab .. " kind")
+            assert_eq(rows(CG.Breakers(kit(h), AD, TD))[ab], nil, ab .. " is still missing by default")
+        end
+    end)
+    it("a row the list finds carries no mod when ABILITY_TO_THREAT has none (Lucent Beam)", function()
+        local r = rows(CG.Breakers(kit("luna"), AD, TD, LIST)).luna_lucent_beam
+        assert_eq(r.mod, nil)
+        assert_eq(r.range, 800)
+        assert_eq(r.kind, "stun")
+    end)
+    it("the list rule drops roots; the either rule keeps them and adds the list", function()
+        assert_eq(CG.Breakers(kit("meepo"), AD, TD, LIST), nil, "Earthbind does not end a channel")
+        assert_eq(CG.DisableRange(kit("meepo"), AD, TD), 1200, "today's answer stays")
+        local e = rows(CG.Breakers(kit("meepo"), AD, TD, { rule = "either" }))
+        assert_true(e.meepo_earthbind ~= nil, "either keeps the role rule's rows")
+        local p = rows(CG.Breakers(kit("pudge"), AD, TD, { rule = "either" }))
+        assert_true(p.pudge_meat_hook ~= nil and p.pudge_dismember ~= nil, "either adds Hook")
+    end)
+    it("gap closers stay out unless opts.gap_close (Charge, Nether Strike)", function()
+        assert_eq(CG.Breakers(kit("spirit_breaker"), AD, TD, LIST), nil)
+        local g = rows(CG.Breakers(kit("spirit_breaker"), AD, TD, { rule = "breaks_channel", gap_close = true }))
+        assert_true(g.spirit_breaker_nether_strike ~= nil and g.spirit_breaker_charge_of_darkness ~= nil)
+        assert_eq(g.spirit_breaker_nether_strike.range, 700)
+    end)
+    it("an older threat_data with no list keeps the role rule whatever opts.rule says", function()
+        local OLD = { ABILITY_TO_THREAT = { x_stun = "m_x", y_root = "m_y" },
+                      THREATS_ON_SELF = { m_x = { role = "magic_burst" }, m_y = { role = "hard_disable" } } }
+        local ad = { CastRange = function() return 600 end }
+        local b = CG.Breakers({ "x_stun", "y_root" }, ad, OLD, LIST)
+        assert_eq(#b, 1)
+        assert_eq(b[1].ability, "y_root")
+        assert_eq(b[1].kind, nil)
+    end)
+    it("opts.reach aoe: Ravage reaches 1250, not the 250 floor; DisableRange takes opts", function()
+        assert_eq(CG.DisableRange(kit("tidehunter"), AD, TD), nil, "today Tidehunter has no breaker")
+        assert_eq(CG.DisableRange(kit("tidehunter"), AD, TD, LIST), 250, "cast range 0 gets the floor")
+        assert_eq(CG.DisableRange(kit("tidehunter"), AD, TD, { rule = "breaks_channel", reach = "aoe" }), 1250)
+        local v = rows(CG.Breakers(kit("faceless_void"), AD, TD, { rule = "breaks_channel", reach = "aoe" }))
+        assert_eq(v.faceless_void_chronosphere.range, 1000, "500 cast range + 500 radius")
+    end)
+    it("opts.reach as a function, a failing one falls back to the cast range, max_range caps", function()
+        local b = rows(CG.Breakers(kit("lion"), AD, TD, { rule = "breaks_channel", reach = function(ab) return ab == "lion_impale" and 900 or nil end }))
+        assert_eq(b.lion_impale.range, 900)
+        assert_eq(b.lion_voodoo.range, 650, "nil from the function: the cast range")
+        local f = rows(CG.Breakers(kit("lion"), AD, TD, { rule = "breaks_channel", reach = function() error("boom") end }))
+        assert_eq(f.lion_impale.range, 650)
+        local c = rows(CG.Breakers(kit("pudge"), AD, TD, { rule = "breaks_channel", max_range = 1000 }))
+        assert_eq(c.pudge_meat_hook.range, 1000, "1300 capped")
+        assert_eq(c.pudge_dismember.range, 250)
+    end)
+    it("AoeReach from the data: no-target radius, point area, line length, cast range, nil", function()
+        assert_eq(CG.AoeReach("tidehunter_ravage", AD), 1250)
+        assert_eq(CG.AoeReach("axe_berserkers_call", AD), 315)
+        assert_eq(CG.AoeReach("enigma_black_hole", AD), 695)
+        assert_eq(CG.AoeReach("magnataur_skewer", AD), 1100)
+        assert_eq(CG.AoeReach("mars_spear", AD), 1200)
+        assert_eq(CG.AoeReach("lion_impale", AD), 650)
+        assert_eq(CG.AoeReach("antimage_mana_void", AD), 600, "a unit-target area counts its target only")
+        assert_eq(CG.AoeReach("no_such_spell", AD), nil)
+        assert_eq(CG.AoeReach("lion_impale", nil), nil)
+    end)
+end)
+
+describe("lib/anim_maps - opts.kv_activities moves 10 rows to the game files' activity (ledger L-031)", function()
+    local function tree_path(rel)
+        local p = package.searchpath("lib.threat_data", package.path)
+        return ((p and p:gsub("lib[/\\]threat_data%.lua$", "")) or "") .. rel
+    end
+    local AM = require("lib.anim_maps")
+    local function collect(opts)
+        local maps = {}
+        AM.RegisterAll({ RegisterMap = function(u, m)
+                             local c = maps[u] or {}; maps[u] = c
+                             for k, v in pairs(m) do c[k] = v end
+                         end,
+                         RegisterParticle = function() end, RegisterParticlePattern = function() end }, opts)
+        return maps
+    end
+    local function count(maps)
+        local rows, falses = 0, 0
+        for _, m in pairs(maps) do
+            for _, v in pairs(m) do if v == false then falses = falses + 1 else rows = rows + 1 end end
+        end
+        return rows, falses
+    end
+    local MOVED = { ancient_apparition_cold_feet = "COLD_FEET", chaos_knight_reality_rift = "OVERRIDE_ABILITY_2",
+                    disruptor_static_storm = "STATIC_STORM", drow_ranger_multishot = "CHANNEL_ABILITY_3",
+                    grimstroke_ink_creature = "GS_INK_CREATURE", grimstroke_soul_chain = "GS_SOUL_CHAIN",
+                    kez_raptor_dance = "CHANNEL_ABILITY_4", nevermore_requiem = 6, tinker_rearm = "CHANNEL_ABILITY_4",
+                    troll_warlord_whirling_axes_ranged = "WHIRLING_AXES_RANGED" }
+    local function key(v) return type(v) == "number" and AM.AB[v] or AM.ACT[v] end
+    it("control: without opts and with {} the 167 rows stay where they were", function()
+        for _, o in ipairs({ false, {} }) do
+            local maps = collect(o or nil)
+            local rows, falses = count(maps)
+            assert_eq(rows, 167)
+            assert_eq(falses, 0)
+            assert_eq(maps.npc_dota_hero_kez[AM.AB[4]].ability, "kez_raptor_dance")
+            assert_eq(maps.npc_dota_hero_tinker[AM.AB[4]].ability, "tinker_rearm")
+            assert_eq(maps.npc_dota_hero_troll_warlord[AM.AB[3]].ability, "troll_warlord_whirling_axes_ranged")
+            assert_eq(maps.npc_dota_hero_nevermore[AM.AB[6]], nil)
+        end
+    end)
+    it("with kv_activities each of the 10 spells sits on its activity; three old keys are marked false", function()
+        local maps = collect({ kv_activities = true })
+        local rows, falses = count(maps)
+        assert_eq(rows, 174, "167 + 10 moved - 3 dropped")
+        assert_eq(falses, 3)
+        local hero_of = {}
+        for h, m in pairs(maps) do for _, v in pairs(m) do if v then hero_of[v.ability] = h end end end
+        for ab, act in pairs(MOVED) do
+            local k = key(act)
+            assert_true(k ~= nil, ab .. ": activity " .. tostring(act) .. " in AnimMaps.ACT")
+            local e = maps[hero_of[ab]][k]
+            assert_true(e and e.ability == ab, ab .. " on " .. tostring(act))
+        end
+        assert_eq(maps.npc_dota_hero_kez[AM.AB[4]], false, "Raven's Veil no longer fires the Dance row")
+        assert_eq(maps.npc_dota_hero_tinker[AM.AB[4]], false, "Keen Teleport and Deploy Turrets")
+        assert_eq(maps.npc_dota_hero_troll_warlord[AM.AB[3]], false, "the melee axes")
+        assert_eq(maps.npc_dota_hero_nevermore[AM.AB[4]].ability, "nevermore_requiem", "a kept old key")
+        assert_eq(maps.npc_dota_hero_kez[AM.AB[2]].ability, "kez_grappling_claw", "other rows untouched")
+        assert_eq(maps.npc_dota_hero_kez[AM.ACT.CHANNEL_ABILITY_4].role, "hard_disable", "the same entry")
+    end)
+    it("with kv_activities every row matches the 7.42a game files, but the 4 ACT_INVALID rows and the 7 kept old keys", function()
+        local f = io.open(tree_path("game_data/npc_abilities.json"), "r")
+        if not f then
+            print("  SKIP  KV activities: game_data/npc_abilities.json not present in this tree")
+            return
+        end
+        local kv = f:read("a"); f:close()
+        local function activity(ab)
+            local a = kv:find('\n    "' .. ab .. '": {', 1, true)
+            if not a then return nil end
+            local b = kv:find('\n    "', a + 1, true) or #kv
+            return kv:sub(a, b):match('"AbilityCastAnimation": "([%w_]+)"')
+        end
+        local function key_of(act)
+            local n = act and act:match("^ACT_DOTA_CAST_ABILITY_(%d)$")
+            if n then return AM.AB[tonumber(n)] end
+            return act and AM.ACT[act:gsub("^ACT_DOTA_", "")]
+        end
+        local before, after = 0, 0
+        for _, o in ipairs({ false, { kv_activities = true } }) do
+            local maps = collect(o or nil)
+            for _, m in pairs(maps) do
+                for k, e in pairs(m) do
+                    if e then
+                        local act = activity(e.ability)
+                        if key_of(act) ~= k then
+                            if o then
+                                assert_true(act == "ACT_INVALID" or (MOVED[e.ability] and m[key(MOVED[e.ability])] == e),
+                                            e.ability .. " on " .. tostring(k) .. " plays " .. tostring(act))
+                                after = after + 1
+                            else
+                                before = before + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        assert_eq(before, 14, "the 14 rows of the L-018 note")
+        assert_eq(after, 11)
+    end)
+    it("ApplyKvFixes works on a brain's own copy by ability name, copies, and never overwrites a row", function()
+        local own = { [1503] = { ability = "kez_raptor_dance", role = "hard_disable" },
+                      [1501] = { ability = "kez_grappling_claw", role = "gap_close" } }
+        local out = AM.ApplyKvFixes(own, AM.KV_ACTIVITY_FIXES.npc_dota_hero_kez)
+        assert_eq(out[AM.ACT.CHANNEL_ABILITY_4], own[1503])
+        assert_eq(out[1503], false)
+        assert_eq(out[1501], own[1501])
+        assert_eq(own[1503].ability, "kez_raptor_dance", "the input is not changed")
+        assert_eq(own[AM.ACT.CHANNEL_ABILITY_4], nil)
+        local taken = { [1503] = { ability = "kez_raptor_dance" }, [AM.ACT.CHANNEL_ABILITY_4] = { ability = "x" } }
+        assert_eq(AM.ApplyKvFixes(taken, AM.KV_ACTIVITY_FIXES.npc_dota_hero_kez)[AM.ACT.CHANNEL_ABILITY_4].ability, "x")
+        assert_eq(AM.ApplyKvFixes(own, nil)[1503], own[1503], "no fixes: a plain copy")
+    end)
+    it("through lib/anim: after a plain registration the opt-in turns Raven's Veil's activity off", function()
+        -- a fresh copy of lib/anim, so the real maps and the subscriber stay out of the shared one
+        local Anim = assert(loadfile(tree_path("lib/anim.lua")))()
+        local saved = { H = Heroes, GUN = NPC.GetUnitName, GFC = GlobalVars.GetFrameCount, GI = Entity.GetIndex,
+                        IST = Entity.IsSameTeam, PIR = NPC.IsPositionInRange, FRA = NPC.FindRotationAngle }
+        local ok, err = pcall(function()
+            local me = { team = 2, pos = { x = 300, y = 0 }, idx = 1 }
+            Heroes = Heroes or {}
+            Heroes.GetLocal = function() return me end
+            NPC.GetUnitName = function(u) return u.name end
+            local fc = 5000
+            GlobalVars.GetFrameCount = function() fc = fc + 1; return fc end
+            Entity.GetIndex = function(e) return e.idx end
+            Entity.IsSameTeam = function(a, b) return a.team == b.team end
+            NPC.IsPositionInRange = function(c, pos, r) return math.sqrt((c.pos.x - pos.x) ^ 2 + (c.pos.y - pos.y) ^ 2) <= r end
+            NPC.FindRotationAngle = function(c, pos) return math.atan(pos.y - c.pos.y, pos.x - c.pos.x) end
+            local kez = { name = "npc_dota_hero_kez", team = 3, pos = { x = 0, y = 0 }, idx = 77 }
+            local got = {}
+            Anim.Subscribe("hard_disable", function(ev) if ev.caster == kez then got[#got + 1] = ev.ability_name end end)
+            AM.RegisterMaps(Anim)
+            Anim.OnUnitAnimation_handler({ unit = kez, activity = AM.AB[4] })
+            assert_eq(got[1], "kez_raptor_dance", "today: Raven's Veil's activity fires the Dance row")
+            AM.RegisterMaps(Anim, { kv_activities = true })
+            Anim.OnUnitAnimation_handler({ unit = kez, activity = AM.AB[4] })
+            assert_eq(#got, 1, "after the opt-in: nothing")
+            Anim.OnUnitAnimation_handler({ unit = kez, activity = AM.ACT.CHANNEL_ABILITY_4 })
+            assert_eq(got[2], "kez_raptor_dance", "the Dance's own activity")
+        end)
+        Heroes, NPC.GetUnitName, GlobalVars.GetFrameCount, Entity.GetIndex = saved.H, saved.GUN, saved.GFC, saved.GI
+        Entity.IsSameTeam, NPC.IsPositionInRange, NPC.FindRotationAngle = saved.IST, saved.PIR, saved.FRA
+        if not ok then error(err, 0) end
+    end)
+    it("the new activities come from Enum.GameActivity, else UCZone's numbers", function()
+        assert_eq(AM.ACT.CHANNEL_ABILITY_4, (Enum.GameActivity and Enum.GameActivity.ACT_DOTA_CHANNEL_ABILITY_4) or 1523)
+        local saved = Enum
+        Enum = { GameActivity = {} }
+        local ok, bare = pcall(function() return assert(loadfile(tree_path("lib/anim_maps.lua")))() end)
+        Enum = { GameActivity = { ACT_DOTA_GS_SOUL_CHAIN = 41 } }
+        local ok2, fresh = pcall(function() return assert(loadfile(tree_path("lib/anim_maps.lua")))() end)
+        Enum = saved
+        assert_true(ok and ok2, "loads")
+        assert_eq(bare.ACT.OVERRIDE_ABILITY_2, 1517)
+        assert_eq(bare.ACT.CHANNEL_ABILITY_4, 1523)
+        assert_eq(bare.ACT.WHIRLING_AXES_RANGED, 1669)
+        assert_eq(bare.ACT.COLD_FEET, 1671)
+        assert_eq(bare.ACT.STATIC_STORM, 1680)
+        assert_eq(bare.ACT.GS_SOUL_CHAIN, 1729)
+        assert_eq(bare.ACT.GS_INK_CREATURE, 1730)
+        assert_eq(fresh.ACT.GS_SOUL_CHAIN, 41)
+        assert_eq(fresh.KV_ACTIVITY_FIXES.npc_dota_hero_grimstroke[2].to, 41, "the fixes use the same numbers")
+    end)
+end)
+
+describe("lib/threat_data - ArrivalEntry, and ComputeArrivalTime's canonical and cast-point options (ledger L-032)", function()
+    local TD = require("lib.threat_data")
+    local caster = { pos = { x = 0, y = 0, z = 0 }, idx = 61 }
+    local me = { pos = { x = 600, y = 0, z = 0 }, idx = 62 }
+    local function near(a, b) return type(a) == "number" and math.abs(a - b) < 1e-9 end
+    it("ArrivalEntry: the exact key, an alias, a canonical name, an ability name, nothing", function()
+        local k, e = TD.ArrivalEntry("modifier_pudge_meat_hook")
+        assert_eq(k, "modifier_pudge_meat_hook")
+        assert_eq(e, TD.THREAT_ARRIVAL_TIMING.modifier_pudge_meat_hook)
+        assert_eq((TD.ArrivalEntry("modifier_spirit_breaker_charge_of_darkness_target")),
+                  "modifier_spirit_breaker_charge_of_darkness", "Charge's mark on its target")
+        assert_eq((TD.ArrivalEntry("modifier_tusk_snowball_target")), "modifier_tusk_snowball_movement")
+        assert_eq((TD.ArrivalEntry("modifier_pudge_dismember_pull")), "modifier_pudge_dismember",
+                  "the canonical name of a key that is not its own canonical name")
+        assert_eq((TD.ArrivalEntry("modifier_kez_grappling_claw_slow")), "modifier_kez_grappling_claw_movement")
+        assert_eq((TD.ArrivalEntry("kez_grappling_claw")), "modifier_kez_grappling_claw_movement", "by kv_ability")
+        assert_eq((TD.ArrivalEntry("modifier_no_such_thing")), nil)
+        assert_eq((TD.ArrivalEntry("")), nil)
+        assert_eq((TD.ArrivalEntry(nil)), nil)
+    end)
+    it("every alias whose canonical name has an entry finds that entry", function()
+        local n = 0
+        for alias, canon in pairs(TD.CANONICAL_MOD_ALIASES) do
+            if TD.THREAT_ARRIVAL_TIMING[canon] and not TD.THREAT_ARRIVAL_TIMING[alias] then
+                local _, e = TD.ArrivalEntry(alias)
+                assert_eq(e, TD.THREAT_ARRIVAL_TIMING[canon], alias)
+                n = n + 1
+            end
+        end
+        assert_eq(n, 12)
+    end)
+    it("ComputeArrivalTime: an alias is nil by default and the canonical entry's time with opts.canonical", function()
+        assert_eq(TD.ComputeArrivalTime("modifier_pudge_dismember_pull", caster, me), nil, "today's answer")
+        local t, pos, entry = TD.ComputeArrivalTime("modifier_pudge_dismember_pull", caster, me, nil, nil, { canonical = true })
+        assert_true(near(t, 0.3), "Dismember's cast point: " .. tostring(t))
+        assert_eq(entry, TD.THREAT_ARRIVAL_TIMING.modifier_pudge_dismember)
+        assert_eq(pos, caster.pos, "impact at the caster")
+        local tk = TD.ComputeArrivalTime("kez_grappling_claw", caster, me, nil, nil, { canonical = true })
+        assert_true(near(tk, 600 / 1800), "the claw's fallback speed 1,800: " .. tostring(tk))
+    end)
+    it("a key gives the same time with or without opts.canonical", function()
+        local a = TD.ComputeArrivalTime("modifier_huskar_life_break_charge", caster, me)
+        local b = TD.ComputeArrivalTime("modifier_huskar_life_break_charge", caster, me, nil, nil, { canonical = true })
+        assert_true(near(a, 0.3 + 600 / 1200), "cast point 0.3 + 600 at 1,200: " .. tostring(a))
+        assert_true(near(b, a))
+    end)
+    it("cast_elapsed_s takes the passed part of the cast point off; cast_point_done all of it; never below 0", function()
+        local base = TD.ComputeArrivalTime("modifier_huskar_life_break_charge", caster, me)
+        local t1 = TD.ComputeArrivalTime("modifier_huskar_life_break_charge", caster, me, nil, nil, { cast_elapsed_s = 0.1 })
+        local t2 = TD.ComputeArrivalTime("modifier_huskar_life_break_charge", caster, me, nil, nil, { cast_point_done = true })
+        local t3 = TD.ComputeArrivalTime("modifier_huskar_life_break_charge", caster, me, nil, nil, { cast_elapsed_s = 5 })
+        assert_true(near(t1, base - 0.1), tostring(t1))
+        assert_true(near(t2, 0.5), tostring(t2))
+        assert_true(near(t3, 0.5), "floored at the travel time: " .. tostring(t3))
+        local h = TD.ComputeArrivalTime("modifier_pudge_meat_hook", caster, me, nil, nil, { cast_elapsed_s = 0.25 })
+        assert_true(near(h, 0.05), "Hook: 0.3 - 0.25: " .. tostring(h))
+    end)
+    it("the live cast point is the one shortened (a modifier handle whose ability answers 0.45)", function()
+        local saved_m, saved_gcp = Modifier, Ability.GetCastPoint
+        Modifier = Modifier or {}
+        local saved_ga = Modifier.GetAbility
+        Modifier.GetAbility = function(h) return h.abil end
+        Ability.GetCastPoint = function(a) return a.cp end
+        local ok, err = pcall(function()
+            local t = TD.ComputeArrivalTime("modifier_pudge_meat_hook", caster, me, { abil = { cp = 0.45 } }, nil,
+                                            { cast_elapsed_s = 0.15 })
+            assert_true(near(t, 0.3), "0.45 - 0.15: " .. tostring(t))
+        end)
+        Modifier.GetAbility = saved_ga
+        Modifier = saved_m
+        Ability.GetCastPoint = saved_gcp
+        if not ok then error(err, 0) end
+    end)
+end)
+
+describe("lib/threat_data - MakeSaveCounters: a brain's own kinds, strict and canonical (ledger L-033)", function()
+    local TD = require("lib.threat_data")
+    local KINDLESS = { "item_magic_wand", "item_magic_stick", "item_faerie_fire", "item_cheese",
+                       "item_heavens_halberd", "item_skypiercer", "item_ethereal_blade_self",
+                       "item_pavise", "item_sphere" }
+    local BURST = "modifier_lion_finger_of_death"     -- invuln, magic_immune, magic_barrier, reflect_target
+    local OMNI = "modifier_juggernaut_omni_slash"     -- physical_immune, damage_block
+    it("the nine item saves really have no SAVE_KIND row, and SaveCounters lets them pass", function()
+        for _, s in ipairs(KINDLESS) do
+            assert_eq(TD.SAVE_KIND[s], nil, s)
+            assert_true(TD.SaveCounters(s, BURST), s .. " passes today")
+        end
+    end)
+    it("control: without opts it answers as SaveCounters for every save and every threat", function()
+        local f = TD.MakeSaveCounters()
+        local saves = {}
+        for s in pairs(TD.SAVE_KIND) do saves[#saves + 1] = s end
+        for _, s in ipairs(KINDLESS) do saves[#saves + 1] = s end
+        saves[#saves + 1] = "lina_flame_cloak"
+        local threats = { "modifier_no_row_here" }
+        for m in pairs(TD.THREAT_COUNTER) do threats[#threats + 1] = m end
+        local n = 0
+        for _, s in ipairs(saves) do
+            assert_eq(f(s, nil), TD.SaveCounters(s, nil))
+            for _, m in ipairs(threats) do
+                if f(s, m) ~= TD.SaveCounters(s, m) then error(s .. " vs " .. m) end
+                n = n + 1
+            end
+        end
+        assert_true(n > 9000, "pairs checked: " .. n)
+    end)
+    it("strict: a kindless item fails against a threat with counters, passes against one without or none", function()
+        local f = TD.MakeSaveCounters({ strict = true })
+        assert_false(f("item_magic_wand", BURST))
+        assert_true(f("item_magic_wand", "modifier_no_row_here"), "no counters: no filter")
+        assert_true(f("item_magic_wand", nil))
+        assert_true(f("lina_flame_cloak", BURST), "a hero's spell still passes with strict = true")
+        assert_true(f("item_cyclone", BURST), "a kind that counters: Eul's is invuln")
+        assert_false(f("item_cyclone", OMNI), "a kind that does not")
+        local all = TD.MakeSaveCounters({ strict = "all" })
+        assert_false(all("lina_flame_cloak", BURST), "strict all: the hero's spell too")
+    end)
+    it("kinds: the brain's row for a kindless save, and in place of a shared row", function()
+        local f = TD.MakeSaveCounters({ strict = true, kinds = { item_ethereal_blade_self = { "physical_immune" },
+                                                                 item_cyclone = { "damage_block" } } })
+        assert_true(f("item_ethereal_blade_self", OMNI), "ethereal vs Omnislash")
+        assert_false(f("item_ethereal_blade_self", BURST), "ethereal vs a magic burst: out")
+        assert_false(f("item_cyclone", BURST), "the brain's row replaces the shared one")
+        assert_true(f("item_cyclone", OMNI))
+        assert_true(TD.SaveCounters("item_cyclone", BURST), "the shared answer is untouched")
+    end)
+    it("canonical: an alias with no counter row is filtered by its canonical name's row", function()
+        local alias = "modifier_spirit_breaker_charge_of_darkness_target"
+        assert_eq(TD.THREAT_COUNTER[alias], nil)
+        assert_true(TD.THREAT_COUNTER[TD.CanonicalMod(alias)] ~= nil)
+        local plain, canon = TD.MakeSaveCounters(), TD.MakeSaveCounters({ canonical = true })
+        assert_true(plain("item_ghost", alias), "today every save passes")
+        assert_false(canon("item_ghost", alias), "Ghost does not answer a charge")
+        assert_true(canon("item_black_king_bar", alias), "BKB is magic_immune")
+    end)
+    it("through a view of the module, as a brain hands it to lib/defense", function()
+        local TDV = setmetatable({ SaveCounters = TD.MakeSaveCounters({ strict = true }) }, { __index = TD })
+        assert_false(TDV.SaveCounters("item_cheese", BURST))
+        assert_eq(TDV.SAVE_KIND, TD.SAVE_KIND)
+        assert_true(TD.SaveCounters("item_cheese", BURST), "the module itself is unchanged")
+    end)
+end)
+
+describe("lib/timing - CanLeave, ExitAbilities and EscapeReadiness's exits (ledger L-034)", function()
+    local T = require("lib.timing")
+    local AD = require("lib.ability_data")
+    local MSx = Enum.ModifierState
+    local function world(fn)
+        local saved = { IS = NPC.IsStunned, HS = NPC.HasState, HM = NPC.HasModifier, GI = NPC.GetItem,
+                        GA = NPC.GetAbilityByIndex, AN = Ability.GetName, AL = Ability.GetLevel,
+                        AH = Ability.IsHidden, AR = Ability.IsReady, AC = Ability.GetCooldown,
+                        MC = Ability.GetManaCost, GM = NPC.GetMana }
+        NPC.IsStunned = function(u) return u.stunned == true end
+        NPC.HasState = function(u, st) return (u.states or {})[st] == true end
+        NPC.HasModifier = function(u, m) return (u.mods or {})[m] == true end
+        NPC.GetItem = function(u, n) return (u.items or {})[n] end
+        NPC.GetAbilityByIndex = function(u, i) return (u.abils or {})[i + 1] end
+        -- items throw here, as the API's gotcha list says one framework path does
+        Ability.GetName = function(a) if a.item then error("arg is not an Ability") end return a.name end
+        Ability.GetLevel = function(a) return a.level or 1 end
+        Ability.IsHidden = function(a) return a.hidden == true end
+        Ability.IsReady = function(a) return a.ready == true end
+        Ability.GetCooldown = function(a) return a.cd or 0 end
+        Ability.GetManaCost = function() return 0 end
+        NPC.GetMana = function() return 500 end
+        local ok, err = pcall(fn)
+        NPC.IsStunned, NPC.HasState, NPC.HasModifier, NPC.GetItem = saved.IS, saved.HS, saved.HM, saved.GI
+        NPC.GetAbilityByIndex, Ability.GetName, Ability.GetLevel = saved.GA, saved.AN, saved.AL
+        Ability.IsHidden, Ability.IsReady, Ability.GetCooldown = saved.AH, saved.AR, saved.AC
+        Ability.GetManaCost, NPC.GetMana = saved.MC, saved.GM
+        if not ok then error(err, 0) end
+    end
+    local function item(ready, cd) return { item = true, ready = ready, cd = cd } end
+    local function abil(name, ready, extra)
+        local a = { name = name, ready = ready }
+        for k, v in pairs(extra or {}) do a[k] = v end
+        return a
+    end
+    local function st(...) local s = {} for _, n in ipairs({ ... }) do s[MSx[n]] = true end return s end
+    it("ExitAbilities: the 50 root_disables abilities of lib/ability_data, channelled ones left out", function()
+        local set = T.ExitAbilities(AD)
+        local n = 0
+        for _ in pairs(set) do n = n + 1 end
+        assert_eq(n, 50)
+        for _, a in ipairs({ "antimage_blink", "queenofpain_blink", "slark_pounce", "mirana_leap",
+                             "storm_spirit_ball_lightning", "faceless_void_time_walk" }) do
+            assert_true(set[a], a)
+        end
+        assert_eq(set.tinker_keen_teleport, nil, "channelled")
+        assert_eq(set.lion_impale, nil, "not an exit")
+        assert_eq(T.ExitAbilities(AD), set, "cached")
+        assert_eq(T.ExitAbilities(AD, "^antimage_").antimage_blink, nil, "skip pattern")
+        assert_eq(next(T.ExitAbilities({})), nil, "a module without ABILITIES")
+    end)
+    it("free: a ready Blink Dagger or blink ability; items found by name, no name read off an item", function()
+        world(function()
+            assert_eq(select(2, T.CanLeave({ items = { item_blink = item(true) } })), "item_blink")
+            local ok, by = T.CanLeave({ abils = { abil("antimage_mana_break", true), abil("antimage_blink", true) } })
+            assert_true(ok)
+            assert_eq(by, "antimage_blink")
+            assert_false(T.CanLeave({ items = { item_blink = item(false, 4) } }), "on cooldown")
+            assert_false(T.CanLeave({ abils = { abil("antimage_blink", true, { level = 0 }) } }), "not learnt")
+            assert_false(T.CanLeave({ abils = { abil("antimage_blink", true, { hidden = true }) } }), "hidden")
+            assert_false(T.CanLeave({ abils = { abil("lion_impale", true) } }), "not an exit")
+            assert_false(T.CanLeave({}), "nothing")
+            assert_false(T.CanLeave(nil))
+        end)
+    end)
+    it("rooted: Force Staff, Pike, Eul's, Wind Waker, BKB, Manta, Caduceus; no Blink, no ability", function()
+        world(function()
+            local rooted = st("MODIFIER_STATE_ROOTED")
+            assert_false(T.CanLeave({ states = rooted, items = { item_blink = item(true) } }))
+            assert_false(T.CanLeave({ states = rooted, abils = { abil("antimage_blink", true) } }))
+            for _, n in ipairs(T.EXIT_ITEMS_ROOTED) do
+                assert_eq(select(2, T.CanLeave({ states = rooted, items = { [n] = item(true) } })), n, n)
+            end
+        end)
+    end)
+    it("held: stunned, hexed, asleep, frozen or a hold modifier the caller names switch everything off", function()
+        world(function()
+            local kit = { item_force_staff = item(true) }
+            assert_false(T.CanLeave({ stunned = true, items = kit }))
+            for _, s in ipairs({ "MODIFIER_STATE_HEXED", "MODIFIER_STATE_NIGHTMARED", "MODIFIER_STATE_FROZEN",
+                                 "MODIFIER_STATE_STUNNED" }) do
+                assert_false(T.CanLeave({ states = st(s), items = kit }), s)
+            end
+            local u = { mods = { modifier_bex_engorge_victim = true }, items = kit }
+            assert_true(T.CanLeave(u), "the modifier alone holds no one")
+            assert_false(T.CanLeave(u, { hold_modifiers = { "modifier_bex_engorge_victim" } }), "Bex's swallowed")
+        end)
+    end)
+    it("muted: no items, abilities still; silenced: no abilities, items still", function()
+        world(function()
+            local kit = { items = { item_force_staff = item(true) }, abils = { abil("antimage_blink", true) } }
+            kit.states = st("MODIFIER_STATE_MUTED")
+            assert_eq(select(2, T.CanLeave(kit)), "antimage_blink")
+            kit.states = st("MODIFIER_STATE_SILENCED")
+            assert_eq(select(2, T.CanLeave(kit)), "item_force_staff")
+            kit.states = st("MODIFIER_STATE_SILENCED", "MODIFIER_STATE_MUTED")
+            assert_false(T.CanLeave(kit))
+        end)
+    end)
+    it("EscapeReadiness: control without opts (items only); with exits 1.0, 0.6, 0.3 or 0 by cooldown", function()
+        world(function()
+            local force = { items = { item_force_staff = item(true) } }
+            assert_eq(T.EscapeReadiness(force, 4), 0, "today Force Staff is not one of its items")
+            assert_eq(T.EscapeReadiness(force, 4, { exits = true }), 1.0)
+            assert_eq(T.EscapeReadiness({ items = { item_force_staff = item(false, 3) } }, 4, { exits = true }), 0.6)
+            assert_eq(T.EscapeReadiness({ items = { item_force_staff = item(false, 6) } }, 4, { exits = true }), 0.3)
+            assert_eq(T.EscapeReadiness({ items = { item_force_staff = item(false, 9) } }, 4, { exits = true }), 0)
+            local bkb = { items = { item_black_king_bar = item(true) } }
+            assert_eq(T.EscapeReadiness(bkb, 4), 1.0, "today's items still count")
+            assert_eq(T.EscapeReadiness(bkb, 4, { exits = true }), 1.0)
+            local held = { stunned = true, items = { item_force_staff = item(true) } }
+            assert_false(T.CanLeave(held))
+            assert_eq(T.EscapeReadiness(held, 4, { exits = true }), 0.6, "ready, but held now [GUESS]")
+            assert_eq(T.ExitCooldown({}), nil, "no exit at all")
+        end)
+    end)
+end)
+
+describe("lib/defense - HandleLineProjectile's walk_gate option (ledger L-037)", function()
+    local Defense = require("lib.defense")
+    local VM = {}
+    VM.__index = VM
+    local function V(x, y) return setmetatable({ x = x, y = y, z = 0 }, VM) end
+    VM.__sub = function(a, b) return V(a.x - b.x, a.y - b.y) end
+    VM.__mul = function(a, k) return V(a.x * k, a.y * k) end
+    function VM.Length2D(a) return math.sqrt(a.x * a.x + a.y * a.y) end
+    function VM.Normalized(a) local l = a:Length2D(); return V(a.x / l, a.y / l) end
+    function VM.Dot(a, b) return a.x * b.x + a.y * b.y end
+    local ME, SRC = { name = "me" }, { name = "npc_dota_hero_mirana" }
+    local CAT = { npc_dota_hero_mirana = { ability = "mirana_arrow", threat_mod = "modifier_mirana_arrow", hit_radius = 115 } }
+    local function run(gate)
+        local logs, sent = {}, {}
+        local d = Defense.New {
+            anim_save_overrides = {}, hero_save_overrides = {}, patched_recommended = {},
+            category_chains = {}, default_chain = {}, TD = { CategoryOf = function() return nil end },
+            tlog = function(_, ev, kv) logs[#logs + 1] = { ev = ev, kv = kv } end,
+            tlog_level = function() return 0 end, now = function() return 0 end,
+        }
+        d.Dispatch = function(_, intent) sent[#sent + 1] = intent end
+        local saved_un = NPC.GetUnitName
+        NPC.GetUnitName = function(u) return u.name end
+        local opts = {
+            me = ME, catalog = CAT, origin = function(u) return u == ME and V(0, 0) or V(1500, 0) end,
+            uname = function(u) return u.name end, is_enemy_hero = function() return true end,
+            walk_gate = gate,
+        }
+        local ok, err = pcall(d.HandleLineProjectile, d, { source = SRC, origin = V(1500, 0), velocity = V(-900, 0), name = "x" }, opts)
+        NPC.GetUnitName = saved_un
+        assert_true(ok, tostring(err))
+        local walked
+        for i = 1, #logs do if logs[i].ev == "line_projectile_walk" then walked = logs[i].kv end end
+        return sent, walked
+    end
+    it("without the option the save is dispatched as before (control)", function()
+        local sent, walked = run(nil)
+        assert_eq(#sent, 1); assert_eq(sent[1], "line_intercept_mirana_arrow"); assert_true(walked == nil)
+    end)
+    it("a gate that says walk: no dispatch, a line_projectile_walk line with t_hit; the ctx carries the geometry", function()
+        local seen
+        local sent, walked = run(function(ctx) seen = ctx; return true, "need=0.6" end)
+        assert_eq(#sent, 0)
+        assert_true(walked ~= nil, "walk line")
+        assert_eq(walked.t_hit, string.format("%.2f", (1500 - 115) / 900))
+        assert_eq(walked.why, "need=0.6")
+        assert_eq(seen.along, 1500); assert_eq(seen.perp, 0); assert_eq(seen.speed, 900)
+        assert_eq(seen.dir.x, -1); assert_eq(seen.origin.x, 1500); assert_true(rawequal(seen.src, SRC))
+    end)
+    it("a gate that says no, or throws: the save goes (control for the fail-safe)", function()
+        assert_eq(#run(function() return false end), 1)
+        assert_eq(#run(function() error("boom") end), 1)
+    end)
+end)
+
+describe("lib/threat_data - BREAK_SOURCES (ledger L-038)", function()
+    -- the tree's root through package.path, as in the L-016 block
+    local function tree_path(rel)
+        local p = package.searchpath("lib.threat_data", package.path)
+        return ((p and p:gsub("lib[/\\]threat_data%.lua$", "")) or "") .. rel
+    end
+    local function read(rel)
+        local f = io.open(tree_path(rel), "r")
+        if not f then return nil end
+        local s = f:read("a"); f:close()
+        return s
+    end
+    local TD = require("lib.threat_data")
+    local FILES = { no = "SPELL_DISPELLABLE_NO", basic = "SPELL_DISPELLABLE_YES", strong = "SPELL_DISPELLABLE_YES_STRONG" }
+    it("nine rows; dispel is one of three words, needs is scepter or talent, the speed cap only on Silver Edge", function()
+        local n = 0
+        for k, v in pairs(TD.BREAK_SOURCES) do
+            n = n + 1
+            assert_true(FILES[v.dispel] ~= nil, k .. " dispel " .. tostring(v.dispel))
+            assert_true(v.needs == nil or v.needs == "scepter" or v.needs == "talent", k .. " needs " .. tostring(v.needs))
+            assert_true(v.speed_cap == nil or k == "item_silver_edge", k .. " speed_cap")
+        end
+        assert_eq(n, 9)
+        assert_eq(TD.BREAK_SOURCES.item_silver_edge.speed_cap, true, "Silver Edge caps the speed")
+    end)
+    it("each key is an ability or item of the 7.42a game files, its dispel what the files say; only Silver Edge is undecided there", function()
+        local ab, items = read("game_data/npc_abilities.json"), read("game_data/items.json")
+        if not (ab and items) then
+            print("  SKIP  BREAK_SOURCES against the game files: game_data/ not present in this tree")
+            return
+        end
+        local undecided = {}
+        for k, v in pairs(TD.BREAK_SOURCES) do
+            local kv = k:find("^item_") and items or ab
+            local a = kv:find('\n    "' .. k .. '": {', 1, true)
+            assert_true(a ~= nil, k .. " in the game files")
+            local b = kv:find('\n    "', a + 1, true) or #kv
+            local d = kv:sub(a, b):match('"SpellDispellableType": "([%w_]+)"')
+            if d == nil then undecided[#undecided + 1] = k else assert_eq(d, FILES[v.dispel], k) end
+        end
+        assert_eq(#undecided, 1)
+        assert_eq(undecided[1], "item_silver_edge")
+    end)
+    it("Break only with Aghanim's Scepter: Doom, Uproar, Ensnare; only with the talent: Shadow Shaman's Hex", function()
+        local want = { doom_bringer_doom = "scepter", primal_beast_uproar = "scepter", naga_siren_ensnare = "scepter",
+                       shadow_shaman_voodoo = "talent" }
+        for k, v in pairs(TD.BREAK_SOURCES) do assert_eq(v.needs, want[k], k) end
+    end)
+    it("Bex.lua's own copy (read with an older lib folder) equals this table", function()
+        local src = read("Bex/Bex.lua")
+        if not src then
+            print("  SKIP  Bex's copy of BREAK_SOURCES: Bex/Bex.lua not present in this tree")
+            return
+        end
+        local a = src:find("Guard.BREAK_SOURCES = TD.BREAK_SOURCES or {", 1, true)
+        assert_true(a ~= nil, "Guard.BREAK_SOURCES in Bex.lua")
+        local b = src:find("\n}", a, true)
+        local n = 0
+        for k, row in src:sub(a, b):gmatch("\n%s*([%w_]+)%s*=%s*(%b{})") do
+            n = n + 1
+            local v = load("return " .. row)()
+            local lib = TD.BREAK_SOURCES[k]
+            assert_true(lib ~= nil, k .. " is in the lib's table")
+            assert_eq(v.dispel, lib.dispel, k .. " dispel")
+            assert_eq(v.needs, lib.needs, k .. " needs")
+            assert_eq(v.speed_cap, lib.speed_cap, k .. " speed_cap")
+        end
+        assert_eq(n, 9)
+    end)
+end)
+
+describe("lib/projectiles - incoming, landing time, subscribers (ledger L-039)", function()
+    -- The old three tests of L-010 above are the control: they still pass.
+    local P = require("lib.projectiles")
+    local T = 100
+    local clock = function() return T end
+    local saved = { IsDormant = Entity.IsDormant, GetTeamNum = Entity.GetTeamNum, GetName = Ability.GetName,
+                    LP = LinearProjectiles }
+    Entity.IsDormant  = function(e) return type(e) == "table" and e.dormant == true end
+    Entity.GetTeamNum = function(e) return type(e) == "table" and e.team or nil end
+    Ability.GetName   = function(a) return type(a) == "table" and a.name or nil end
+    local function src(x, y, extra)
+        local e = { pos = { x = x, y = y, z = 0 }, team = 3 }
+        for k, v in pairs(extra or {}) do e[k] = v end
+        return e
+    end
+    local HERO = { pos = { x = 1000, y = 0, z = 0 }, team = 2 }
+    local function near(a, b, msg)
+        assert_true(type(a) == "number" and math.abs(a - b) < 1e-6,
+            (msg or "near") .. ": got " .. tostring(a) .. ", want " .. tostring(b))
+    end
+    local function bolt(h, s, extra)
+        local d = { handle = h, source = s, target = HERO, ability = { name = "sven_storm_bolt" },
+                    moveSpeed = 1000, dodgeable = true, isAttack = false, expireTime = 0, maxImpactTime = 0 }
+        for k, v in pairs(extra or {}) do d[k] = v end
+        P.OnProjectile(d)
+        return P.Get(h)
+    end
+    local function handles(list)
+        local t = {}
+        for i = 1, #list do t[#t + 1] = list[i].handle end
+        table.sort(t)
+        return table.concat(t, ",")
+    end
+    it("a target record keeps where its source stood, its ability's name and its team, read at create", function()
+        T = 100; P.Init { now = clock }
+        local s = src(100, 0)
+        local r = bolt(1, s)
+        assert_eq(r.p0.x, 100); assert_eq(r.ab_name, "sven_storm_bolt"); assert_eq(r.src_team, 3)
+        s.pos = { x = 500, y = 0, z = 0 }
+        assert_eq(P.Get(1).p0.x, 100, "p0 stays the position at create")
+        r = bolt(2, s, { ability = { name = "" } })
+        assert_eq(r.ab_name, nil, "an empty name is no name")
+    end)
+    it("Eta: a bolt from 900 away at 1,000 lands in 0.9 s, and 0.4 s after half a second", function()
+        T = 100; P.Init { now = clock }
+        local r = bolt(3, src(100, 0))
+        near(P.Eta(r, 100, HERO.pos), 0.9)
+        near(P.Eta(r, 100.5, HERO.pos), 0.4)
+        T = 100.5
+        near(P.Eta(r, nil, HERO.pos), 0.4, "now defaults to the module's clock")
+        near(P.Eta(r, 102, HERO.pos), 0, "never below 0")
+    end)
+    it("Eta: a moving target is measured where it stands now", function()
+        T = 100; P.Init { now = clock }
+        local r = bolt(4, src(100, 0))
+        near(P.Eta(r, 100.5, { x = 1300, y = 0 }), 0.7, "it walked 300 away")
+        near(P.Eta(r, 100.5, { x = 700, y = 0 }), 0.1, "it walked 300 closer")
+    end)
+    it("Eta: nil with no source, a dormant source, no speed, no record or no target position", function()
+        T = 100; P.Init { now = clock }
+        local r = bolt(5, nil)
+        assert_eq(r.p0, nil); assert_eq(P.Eta(r, 100, HERO.pos), nil, "no source")
+        r = bolt(6, src(100, 0, { dormant = true }))
+        assert_eq(r.p0, nil, "a dormant source's position is not kept")
+        assert_eq(P.Eta(r, 100, HERO.pos), nil, "dormant source")
+        assert_eq(r.src_team, 3, "its team is kept")
+        r = bolt(7, src(100, 0), { moveSpeed = 0 })
+        assert_eq(P.Eta(r, 100, HERO.pos), nil, "no speed")
+        assert_eq(P.Eta(nil, 100, HERO.pos), nil, "no record")
+        assert_eq(P.Eta(bolt(8, src(100, 0)), 100, nil), nil, "no target position")
+    end)
+    it("Eta: a max_impact later than now is used; a past or 0 one is not", function()
+        T = 100; P.Init { now = clock }
+        local r = bolt(9, src(100, 0), { maxImpactTime = 100.3 })
+        near(P.Eta(r, 100, HERO.pos), 0.3)
+        near(P.Eta(r, 100.5, HERO.pos), 0.4, "past it: from distance and speed")
+        near(P.Eta(bolt(10, nil, { maxImpactTime = 101 }), 100, HERO.pos), 1.0, "even with no source")
+        near(P.Eta(bolt(11, src(100, 0)), 100, HERO.pos), 0.9, "0 (F7) is not used")
+    end)
+    it("a line record: the time until its front is level with the spot, and the spot's distance from the line", function()
+        T = 100; P.Init { now = clock }
+        P.OnLinearProjectileCreate({ handle = 20, source = src(0, 0), origin = { x = 0, y = 0 },
+            velocity = { x = 1600, y = 0 }, maxSpeed = 1600, distance = 1300 })
+        local r = P.Get(20)
+        assert_eq(r.src_team, 3)
+        local e, d = P.Eta(r, 100, { x = 800, y = 120 })
+        near(e, 0.5); near(d, 120)
+        e, d = P.Eta(r, 100.25, { x = 800, y = -60 })
+        near(e, 0.25); near(d, 60)
+        assert_eq(P.Eta(r, 100.6, { x = 800, y = 0 }), nil, "its front is past that level")
+        assert_eq(P.Eta(r, 100, { x = 1400, y = 0 }), nil, "beyond the end of its flight")
+        assert_eq(P.Eta(r, 100, nil), nil, "no spot")
+    end)
+    it("Incoming: the target records at the unit, attacks true, false or nil; Linear: the line records", function()
+        T = 100; P.Init { now = clock }
+        bolt(30, src(100, 0))
+        bolt(31, src(100, 0), { isAttack = true })
+        bolt(32, src(100, 0), { target = { pos = { x = 0, y = 0 } } })
+        P.OnLinearProjectileCreate({ handle = 33, origin = { x = 0, y = 0 }, velocity = { x = 1, y = 0 } })
+        assert_eq(handles(P.Incoming(HERO)), "30,31")
+        assert_eq(handles(P.Incoming(HERO, { attacks = true })), "31")
+        assert_eq(handles(P.Incoming(HERO, { attacks = false })), "30")
+        assert_eq(handles(P.Incoming(nil)), "")
+        assert_eq(handles(P.Linear()), "33")
+    end)
+    it("two subscribers get every create and destroy after the probe; one that errors stops nothing", function()
+        local seen = {}
+        P.subscribers = {}
+        P.Init { now = clock, probe = function(ev) seen[#seen + 1] = "probe:" .. ev end }
+        assert_true(P.Subscribe(function(ev, rec, data)
+            seen[#seen + 1] = "a:" .. ev .. ":" .. tostring(rec and rec.handle) .. ":" .. tostring(data.handle)
+        end))
+        assert_true(P.Subscribe(function() error("subscriber boom") end))
+        assert_true(P.Subscribe(function(ev) seen[#seen + 1] = "c:" .. ev end))
+        assert_false(P.Subscribe("not a function"))
+        local cbs = {}
+        P.Wire(cbs)
+        cbs.OnProjectile({ handle = 40, moveSpeed = 900 })
+        cbs.OnTargetProjectileDestroy({ handle = 40 })
+        cbs.OnTargetProjectileDestroy({ handle = 41 })
+        assert_eq(table.concat(seen, ","), "probe:create,a:create:40:40,c:create,"
+            .. "probe:destroy,a:destroy:40:40,c:destroy,probe:destroy,a:destroy:nil:41,c:destroy")
+        P.subscribers = {}
+    end)
+    it("Init leaves the subscribers; a key replaces the earlier subscriber with that key", function()
+        P.subscribers = {}
+        local n = { a = 0, b = 0, c = 0 }
+        P.Subscribe(function() n.a = n.a + 1 end, "bex")
+        P.Subscribe(function() n.b = n.b + 1 end)
+        P.Init { now = clock }
+        P.OnProjectile({ handle = 50 })
+        assert_eq(n.a, 1, "kept through Init"); assert_eq(n.b, 1)
+        P.Subscribe(function() n.c = n.c + 1 end, "bex")
+        assert_eq(#P.subscribers, 2, "replaced, not added")
+        P.OnProjectile({ handle = 51 })
+        assert_eq(n.a, 1, "the replaced one is gone"); assert_eq(n.c, 1); assert_eq(n.b, 2)
+        P.subscribers = {}
+    end)
+    it("Poll: a line's position from LinearProjectiles, at most every 0.05 s; Eta takes a fresh one; no global, nothing", function()
+        T = 100; P.Init { now = clock }
+        P.OnLinearProjectileCreate({ handle = 60, origin = { x = 0, y = 0 }, velocity = { x = 1000, y = 0 },
+            maxSpeed = 1000, distance = 2000 })
+        local calls = 0
+        LinearProjectiles = { GetAll = function()
+            calls = calls + 1
+            return { { handle = 60, position = { x = 500, y = 0 }, velocity = { x = 1000, y = 0 },
+                       start_position = { x = 0, y = 0 }, max_speed = 1000, max_dist = 2000 } }
+        end }
+        assert_true(P.Poll(100.1))
+        local r = P.Get(60)
+        assert_eq(r.pos.x, 500); near(r.pos_t, 100.1); assert_eq(r.adopted, nil)
+        assert_false(P.Poll(100.12), "too soon"); assert_eq(calls, 1)
+        near(P.Eta(r, 100.1, { x = 800, y = 0 }), 0.3, "the polled position")
+        near(P.Eta(r, 100.2, { x = 800, y = 0 }), 0.2, "moved on by the time since")
+        near(P.Eta(r, 100.4, { x = 800, y = 0 }), 0.4, "a stale one is not used")
+        LinearProjectiles = nil
+        assert_false(P.Poll(101), "without the global")
+        LinearProjectiles = { GetAll = function() error("GetAll boom") end }
+        assert_false(P.Poll(102), "GetAll errors")
+        LinearProjectiles = nil
+    end)
+    it("Poll adopts a line it has no record for, once, and the subscribers get a create", function()
+        T = 100; P.Init { now = clock }
+        P.subscribers = {}
+        local seen = {}
+        P.Subscribe(function(ev, rec) seen[#seen + 1] = ev .. ":" .. rec.handle .. ":" .. tostring(rec.adopted) end)
+        local s = src(0, 0)
+        LinearProjectiles = { GetAll = function()
+            return { { handle = 70, position = { x = 400, y = 0 }, velocity = { x = 1600, y = 0 },
+                       start_position = { x = 0, y = 0 }, max_speed = 1600, max_dist = 1300, source = s } }
+        end }
+        assert_true(P.Poll(100))
+        local r = P.Get(70)
+        assert_eq(r.kind, "line"); assert_true(r.adopted); assert_eq(r.name, nil)
+        assert_eq(r.source, s); assert_eq(r.src_team, 3); assert_eq(r.distance, 1300); assert_eq(r.origin.x, 0)
+        near(r.t0, 99.75, "t0 from the distance it has flown")
+        near(P.Eta(r, 100, { x = 800, y = 0 }), 0.25)
+        assert_true(P.Poll(100.1))
+        assert_eq(table.concat(seen, ","), "create:70:true", "adopted once")
+        assert_eq(handles(P.Linear()), "70")
+        P.subscribers = {}
+        LinearProjectiles = nil
+    end)
+    it("a loc record: its spots, its flags and landing time; Wire chains it; GC ends it after its flight", function()
+        T = 100; P.Init { now = clock }
+        P.subscribers = {}
+        local seen = {}
+        P.Subscribe(function(ev, rec) seen[#seen + 1] = ev .. ":" .. rec.kind end)
+        local cbs = {}
+        P.Wire(cbs)
+        assert_true(type(cbs.OnProjectileLoc) == "function", "Wire chains OnProjectileLoc")
+        cbs.OnProjectileLoc({ handle = 80, source = src(0, 0), sourceLoc = { x = 0, y = 0 },
+            targetLoc = { x = 600, y = 0 }, moveSpeed = 1200, dodgeable = false, isAttack = false, expireTime = 0 })
+        local r = P.Get(80)
+        assert_eq(r.kind, "loc"); assert_eq(r.p0.x, 0); assert_eq(r.target_loc.x, 600)
+        assert_eq(r.speed, 1200); assert_eq(r.dodgeable, false); assert_eq(r.src_team, 3)
+        local e, d = P.Eta(r, 100.25, { x = 600, y = 80 })
+        near(e, 0.25); near(d, 80)
+        assert_eq(handles(P.Incoming(HERO)), "", "not a target record")
+        P.GC(100.5 + P.LOC_SLACK_S - 0.01)
+        assert_true(P.Get(80) ~= nil, "kept through its slack")
+        P.GC(100.5 + P.LOC_SLACK_S + 0.01)
+        assert_eq(P.Get(80), nil, "ended by GC")
+        assert_eq(table.concat(seen, ","), "create:loc")
+        P.subscribers = {}
+    end)
+    Entity.IsDormant, Entity.GetTeamNum, Ability.GetName = saved.IsDormant, saved.GetTeamNum, saved.GetName
+    LinearProjectiles = saved.LP
+    P.subscribers = {}
+    P.Init()
+end)
+
+describe("lib/armed - a projectile row (ledger L-040)", function()
+    local Armed = require("lib.armed")
+    local P = require("lib.projectiles")
+    local saved = { HasModifier = NPC.HasModifier, GetAbility = NPC.GetAbility, IsStunned = NPC.IsStunned,
+                    IsInAbilityPhase = Ability.IsInAbilityPhase, IsDormant = Entity.IsDormant }
+    NPC.HasModifier = function() return false end
+    NPC.GetAbility = function() return nil end
+    NPC.IsStunned = function() return false end
+    Ability.IsInAbilityPhase = function() return true end
+    Entity.IsDormant = function() return false end
+    local T = 100
+    local ME = { idx = 1, pos = { x = 0, y = 0 } }
+    local function caster(x) return { idx = 7, pos = { x = x, y = 0 }, alive = true } end
+    local function sched(over)
+        local log, fired = {}, {}
+        local cfg = {
+            rows = {}, now = function() return T end, me = function() return ME end,
+            tlog = function(lv, ev, kv) log[#log + 1] = { lv = lv, ev = ev, kv = kv } end,
+            head_save = function() return "item_cyclone" end,
+            lead_of = function() return 0.4 end,
+            fire = function(row, t_imp) fired[#fired + 1] = { row = row, t_imp = t_imp }; return true end,
+            alive = function(u) return u ~= nil and u.alive ~= false end,
+            projectiles = P,
+        }
+        for k, v in pairs(over or {}) do cfg[k] = v end
+        return Armed.New(cfg), cfg, log, fired
+    end
+    local function ends(log)
+        local out = {}
+        for i = 1, #log do if log[i].ev:sub(-4) == "_end" then out[#out + 1] = log[i].kv.why end end
+        return table.concat(out, ",")
+    end
+    -- a stun bolt from 1,000 away at 1,000: it lands 1 s after T = 100
+    local function bolt(h, src)
+        P.OnProjectile({ handle = h, source = src, target = ME, moveSpeed = 1000, dodgeable = true,
+                         isAttack = false, expireTime = 0, maxImpactTime = 0 })
+        return P.Get(h)
+    end
+    local function row(h, c, extra)
+        local r = { kind = "projectile", handle = h, caster = c, mod = "modifier_sven_storm_bolt",
+                    ability = "sven_storm_bolt", category = "targeted_disable" }
+        for k, v in pairs(extra or {}) do r[k] = v end
+        return r
+    end
+    it("Armed.EVENTS.projectile is projectile_threat; a projectile row fires at its save's lead, with handle and speed", function()
+        T = 100; P.Init { now = function() return T end }
+        assert_eq(Armed.EVENTS.projectile, "projectile_threat")
+        local c = caster(1000)
+        bolt(201, c)
+        local s, _, log, fired = sched()
+        assert_true(s:Arm("proj:201", row(201, c)))
+        T = 100.5; s:Tick()
+        assert_eq(#fired, 0, "0.5 s left, lead 0.4: waits")
+        T = 100.65; s:Tick()
+        assert_eq(#fired, 1, "fires at 0.35 s")
+        assert_true(math.abs(fired[1].t_imp - 0.35) < 1e-6, "its landing time")
+        assert_eq(log[1].ev, "projectile_threat_fire")
+        assert_eq(log[1].kv.handle, "201"); assert_eq(log[1].kv.speed, "1000"); assert_eq(log[1].kv.save, "item_cyclone")
+        assert_eq(ends(log), "fired")
+        assert_eq(log[#log].ev, "projectile_threat_end")
+    end)
+    it("a destroyed record ends the row with no fire", function()
+        T = 100; P.Init { now = function() return T end }
+        local c = caster(1000)
+        bolt(202, c)
+        local s, _, log, fired = sched()
+        s:Arm("proj:202", row(202, c))
+        T = 100.2; s:Tick()
+        assert_eq(s:Count(), 1)
+        P.OnTargetProjectileDestroy({ handle = 202 })
+        T = 100.3; s:Tick()
+        assert_eq(#fired, 0); assert_eq(s:Count(), 0); assert_eq(ends(log), "ended")
+    end)
+    it("a dead caster or no caster with caster_optional still fires", function()
+        T = 100; P.Init { now = function() return T end }
+        local c = caster(1000)
+        bolt(203, c)
+        local s, _, log, fired = sched()
+        s:Arm("proj:203", row(203, c, { caster_optional = true }))
+        c.alive = false
+        T = 100.65; s:Tick()
+        assert_eq(#fired, 1, "dead caster"); assert_eq(ends(log), "fired")
+        local s2, _, log2, fired2 = sched()
+        P.OnProjectile({ handle = 204, target = ME, moveSpeed = 1000, maxImpactTime = 100.9 })
+        s2:Arm("proj:204", row(204, nil, { caster_optional = true }))
+        T = 100.55; s2:Tick()
+        assert_eq(#fired2, 1, "no caster (from the fog), its max_impact"); assert_eq(ends(log2), "fired")
+    end)
+    it("no landing time: eta_unknown 0.05 fires at once; without it the row drops no_timing", function()
+        T = 100; P.Init { now = function() return T end }
+        bolt(205, nil)                                     -- no source: no p0, no Eta
+        local s, _, log, fired = sched()
+        s:Arm("proj:205", row(205, nil, { caster_optional = true, eta_unknown = 0.05 }))
+        T = 100.05; s:Tick()
+        assert_eq(#fired, 1, "fired at once"); assert_true(math.abs(fired[1].t_imp - 0.05) < 1e-6)
+        bolt(206, nil)
+        local s2, _, log2, fired2 = sched()
+        s2:Arm("proj:206", row(206, nil, { caster_optional = true }))
+        T = 100.1; s2:Tick()
+        assert_eq(#fired2, 0); assert_eq(ends(log2), "no_timing")
+    end)
+    it("a projectile row without caster_optional, its caster dead, drops caster_gone", function()
+        T = 100; P.Init { now = function() return T end }
+        local c = caster(800)
+        local s, _, log, fired = sched()
+        bolt(207, c)
+        s:Arm("proj:207", row(207, c))
+        c.alive = false
+        T = 100.7; s:Tick()
+        assert_eq(#fired, 0); assert_eq(ends(log), "caster_gone")
+    end)
+    it("a cast-point row with a dead caster still drops caster_gone (control)", function()
+        T = 100
+        local c = caster(800)
+        local s, _, log, fired = sched()
+        s:Arm("m:7", { caster = c, mod = "m", ability = "a", cp = 1.0, caster_optional = nil })
+        c.alive = false
+        T = 100.7; s:Tick()
+        assert_eq(#fired, 0); assert_eq(ends(log), "caster_gone")
+    end)
+    it("a brain's own kinds entry for projectile still overrides (control)", function()
+        T = 100
+        local seen = 0
+        local s, _, log, fired = sched({ kinds = { projectile = function() seen = seen + 1; return nil, "mine" end } })
+        s:Arm("proj:209", row(209, caster(1000)))
+        s:Tick()
+        assert_eq(seen, 1); assert_eq(#fired, 0); assert_eq(ends(log), "mine")
+    end)
+    it("cfg.projectiles is read when given, else lib/projectiles is required", function()
+        T = 100; P.Init { now = function() return T end }
+        local fake = { Get = function(h) return h == 9 and { speed = 777 } or nil end,
+                       Eta = function() return 0.2 end }
+        local s, _, log, fired = sched({ projectiles = fake })
+        s:Arm("proj:9", row(9, caster(500)))
+        T = 100.01; s:Tick()
+        assert_eq(#fired, 1, "the given module"); assert_eq(log[1].kv.speed, "777")
+        local c = caster(1000)
+        bolt(208, c)
+        local s2, cfg2, _, fired2 = sched()
+        cfg2.projectiles = nil
+        s2:Arm("proj:208", row(208, c))
+        T = 100.65; s2:Tick()
+        assert_eq(#fired2, 1, "required when not given")
+    end)
+    NPC.HasModifier, NPC.GetAbility, NPC.IsStunned = saved.HasModifier, saved.GetAbility, saved.IsStunned
+    Ability.IsInAbilityPhase, Entity.IsDormant = saved.IsInAbilityPhase, saved.IsDormant
+    P.Init()
+end)
+
+describe("lib/damage - InFlight (ledger L-041)", function()
+    local Damage = require("lib.damage")
+    local P = require("lib.projectiles")
+    local saved = { GetTrueDamage = NPC.GetTrueDamage, GetArmorDamageMultiplier = NPC.GetArmorDamageMultiplier,
+                    IsDormant = Entity.IsDormant }
+    NPC.GetTrueDamage = function(u)
+        if type(u) == "table" and u.boom then error("GetTrueDamage boom") end
+        return type(u) == "table" and u.dmg or nil
+    end
+    NPC.GetArmorDamageMultiplier = function(u) return type(u) == "table" and u.armor_mult or 1.0 end
+    Entity.IsDormant = function(e) return type(e) == "table" and e.dormant == true end
+    local T = 100
+    local ME = { idx = 1, pos = { x = 0, y = 0, z = 0 }, armor_mult = 0.75 }
+    local function attacker(x, dmg, extra)
+        local e = { pos = { x = x, y = 0, z = 0 }, dmg = dmg }
+        for k, v in pairs(extra or {}) do e[k] = v end
+        return e
+    end
+    local function shot(h, src, extra)
+        local d = { handle = h, source = src, target = ME, moveSpeed = 1000, dodgeable = true, isAttack = true,
+                    expireTime = 0, maxImpactTime = 0 }
+        for k, v in pairs(extra or {}) do d[k] = v end
+        P.OnProjectile(d)
+    end
+    local function near(a, b, msg)
+        assert_true(type(a) == "number" and math.abs(a - b) < 1e-6,
+            (msg or "near") .. ": got " .. tostring(a) .. ", want " .. tostring(b))
+    end
+    it("the existing exports are there as before (control)", function()
+        for _, n in ipairs({ "GetRecentDamage", "GetRecentDamageBySource", "GetDamageRate", "Forget",
+                             "MitigatedToRawHP", "Kills", "OnEntityHurt_handler", "OnUpdateEx_handler",
+                             "OnEntityDestroy_handler", "OnProjectile_handler", "OnLinearProjectileCreate_handler",
+                             "OnModifierCreate_handler", "Wire", "Init", "IsStage2Active" }) do
+            assert_eq(type(Damage[n]), "function", n)
+        end
+        near(Damage.MitigatedToRawHP(ME, { physical = 100 }), 75)
+    end)
+    it("two attacks landing within the horizon: their damage after armor, and two", function()
+        T = 100; P.Init { now = function() return T end }
+        shot(301, attacker(300, 100))           -- lands in 0.3 s
+        shot(302, attacker(500, 60))            -- 0.5 s
+        local raw, n = Damage.InFlight(ME, 0.6, { projectiles = P })
+        near(raw, 120, "(100 + 60) x 0.75"); assert_eq(n, 2)
+    end)
+    it("not counted: past the horizon, a spell, at another unit, no source, a dormant source, a damage call that errors", function()
+        T = 100; P.Init { now = function() return T end }
+        shot(311, attacker(300, 100))                                   -- counted
+        shot(312, attacker(900, 500))                                   -- 0.9 s: past 0.6
+        shot(313, attacker(300, 500), { isAttack = false })             -- a spell
+        shot(314, attacker(300, 500), { target = { pos = { x = 5000, y = 0 } } })
+        shot(315, nil)                                                  -- no source
+        shot(316, attacker(300, 500, { dormant = true }))               -- no landing time
+        shot(317, attacker(300, 500, { boom = true }))                  -- pcall
+        local raw, n = Damage.InFlight(ME, 0.6, { projectiles = P })
+        near(raw, 75); assert_eq(n, 1)
+        T = 100.35
+        raw, n = Damage.InFlight(ME, 0.6, { projectiles = P })
+        near(raw, 450, "half a second later the 0.9 s one lands within 0.6 s too: (100 + 500) x 0.75"); assert_eq(n, 2)
+        raw, n = Damage.InFlight(ME, 0.6, { projectiles = P, now = 100 })
+        near(raw, 75, "opts.now"); assert_eq(n, 1)
+    end)
+    it("the loaded lib/projectiles is read when opts gives none; nothing to read gives 0 and 0", function()
+        T = 100; P.Init { now = function() return T end }
+        shot(321, attacker(300, 100))
+        local raw, n = Damage.InFlight(ME, 1.0)
+        near(raw, 75, "package.loaded"); assert_eq(n, 1)
+        raw, n = Damage.InFlight(ME, 1.0, { projectiles = {} })
+        assert_eq(raw, 0); assert_eq(n, 0, "a module without Incoming")
+        local keep_loaded, keep_path = package.loaded["lib.projectiles"], package.path
+        package.loaded["lib.projectiles"] = nil
+        package.path = "./no_such_dir/?.lua"
+        local ok, r2, n2 = pcall(Damage.InFlight, ME, 1.0)
+        package.loaded["lib.projectiles"], package.path = keep_loaded, keep_path
+        assert_true(ok, "no error without the module")
+        assert_eq(r2, 0); assert_eq(n2, 0, "no module")
+        raw, n = Damage.InFlight(ME, 1.0)
+        near(raw, 75, "loaded again: read again"); assert_eq(n, 1)
+        assert_eq(Damage.InFlight(nil, 1.0), 0); assert_eq(Damage.InFlight(ME, nil), 0)
+    end)
+    NPC.GetTrueDamage, NPC.GetArmorDamageMultiplier = saved.GetTrueDamage, saved.GetArmorDamageMultiplier
+    Entity.IsDormant = saved.IsDormant
+    P.Init()
+end)
+
+describe("lib/defense - HandleLineProjectile's options for more lines and for fog (ledger L-042)", function()
+    local Defense = require("lib.defense")
+    local VM = {}
+    VM.__index = VM
+    local function V(x, y) return setmetatable({ x = x, y = y, z = 0 }, VM) end
+    VM.__sub = function(a, b) return V(a.x - b.x, a.y - b.y) end
+    VM.__mul = function(a, k) return V(a.x * k, a.y * k) end
+    function VM.Length2D(a) return math.sqrt(a.x * a.x + a.y * a.y) end
+    function VM.Normalized(a) local l = a:Length2D(); return V(a.x / l, a.y / l) end
+    function VM.Dot(a, b) return a.x * b.x + a.y * b.y end
+    local ME = { name = "me" }
+    local MI = { name = "npc_dota_hero_mirana" }
+    local LI = { name = "npc_dota_hero_lion" }
+    local PU = { name = "npc_dota_hero_pudge" }
+    local ARROW = { ability = "mirana_arrow", threat_mod = "modifier_mirana_arrow", hit_radius = 115, speed = 900 }
+    local SPIKE = { ability = "lion_impale", hit_radius = 140, speed = 2800 }
+    local OTHER = { ability = "lion_other_line", hit_radius = 100, speed = 1400 }
+    local HOOK = { ability = "pudge_meat_hook", threat_mod = "modifier_pudge_meat_hook", hit_radius = 130, speed = 1600 }
+    local CAT = { npc_dota_hero_mirana = ARROW, npc_dota_hero_lion = { SPIKE, OTHER } }
+    -- one call; returns the dispatches, the log lines and the dedup keys seen
+    local function run(data, extra)
+        local logs, sent, keys = {}, {}, { asked = {}, marked = {} }
+        local d = Defense.New {
+            anim_save_overrides = {}, hero_save_overrides = {}, patched_recommended = {},
+            category_chains = {}, default_chain = {}, TD = { CategoryOf = function() return nil end },
+            tlog = function(lvl, ev, kv) logs[#logs + 1] = { lvl = lvl, ev = ev, kv = kv } end,
+            tlog_level = function() return 0 end, now = function() return 0 end,
+        }
+        d.Dispatch = function(_, intent, mod, caster) sent[#sent + 1] = { intent = intent, mod = mod, caster = caster } end
+        local saved_un = NPC.GetUnitName
+        NPC.GetUnitName = function(u) return u.name end
+        local opts = {
+            me = ME, catalog = CAT, tlog3 = true,
+            origin = function(u) return u == ME and V(0, 0) or V(1500, 0) end,
+            uname = function(u) return u.name end, is_enemy_hero = function() return true end,
+            dedup_responded = function(k, mod) keys.asked[#keys.asked + 1] = k; return keys.block == k end,
+            dedup_mark = function(k, mod) keys.marked[#keys.marked + 1] = k end,
+        }
+        for k, v in pairs(extra or {}) do
+            if k == "block" then keys.block = v else opts[k] = v end
+        end
+        local ok, err = pcall(d.HandleLineProjectile, d, data, opts)
+        NPC.GetUnitName = saved_un
+        assert_true(ok, tostring(err))
+        return sent, logs, keys
+    end
+    local function find(logs, ev, field, value)
+        for i = 1, #logs do
+            local l = logs[i]
+            if l.ev == ev and (field == nil or (l.kv and l.kv[field] == value)) then return l end
+        end
+        return nil
+    end
+    local function line(src, x, vx, h, name) return { source = src, origin = V(x, 0), velocity = V(vx, 0), handle = h, name = name or "x" } end
+    it("the four options are listed in Defense.LINE_OPTIONS", function()
+        assert_true(type(Defense.LINE_OPTIONS) == "table")
+        for _, n in ipairs({ "entry_log_level", "match", "sourceless", "catalog_by_name" }) do
+            assert_true(Defense.LINE_OPTIONS[n] == true, n)
+        end
+    end)
+    it("no option: an entry is answered as before, olpc_entered at level 1, a line with no source skipped (control)", function()
+        local sent, logs = run(line(MI, 1500, -900, 1))
+        assert_eq(#sent, 1); assert_eq(sent[1].intent, "line_intercept_mirana_arrow"); assert_true(rawequal(sent[1].caster, MI))
+        assert_eq(find(logs, "olpc_entered").lvl, 1)
+        sent, logs = run(line(nil, 1500, -900, 2))
+        assert_eq(#sent, 0)
+        assert_true(find(logs, "projectile_skip", "reason", "src_not_npc") ~= nil, "src_not_npc")
+        sent = run(line(PU, 900, -1600, 3))
+        assert_eq(#sent, 0, "a hero not in the catalog")
+    end)
+    it("entry_log_level sets the level of olpc_entered", function()
+        local _, logs = run(line(MI, 1500, -900, 4), { entry_log_level = 3 })
+        assert_eq(find(logs, "olpc_entered").lvl, 3)
+    end)
+    it("match: true answers, false skips with entry_mismatch and the speed, an error answers and logs it", function()
+        local got
+        local sent = run(line(MI, 1500, -900, 5), { match = function(e, d, s) got = s; return true end })
+        assert_eq(#sent, 1); assert_eq(got, 900, "the speed it is given")
+        local logs
+        sent, logs = run(line(MI, 1500, -450, 6), { match = function() return false end })
+        assert_eq(#sent, 0)
+        local l = find(logs, "projectile_skip", "reason", "entry_mismatch")
+        assert_true(l ~= nil, "entry_mismatch"); assert_eq(l.lvl, 2); assert_eq(l.kv.speed, "450")
+        sent, logs = run(line(MI, 1500, -900, 7), { match = function() error("boom") end })
+        assert_eq(#sent, 1, "an error counts as a match")
+        assert_true(find(logs, "error", "where", "line_match") ~= nil)
+    end)
+    it("a list of entries: the first that matches wins; without match the first", function()
+        local by_speed = function(e, d, s) return math.abs(s - e.speed) <= 0.15 * e.speed end
+        local sent = run(line(LI, 700, -1400, 8), { match = by_speed })
+        assert_eq(#sent, 1); assert_eq(sent[1].intent, "line_intercept_lion_other_line")
+        sent = run(line(LI, 700, -2800, 9), { match = by_speed })
+        assert_eq(sent[1].intent, "line_intercept_lion_impale")
+        local logs
+        sent, logs = run(line(LI, 700, -500, 10), { match = by_speed })
+        assert_eq(#sent, 0); assert_true(find(logs, "projectile_skip", "reason", "entry_mismatch") ~= nil)
+        sent = run(line(LI, 700, -500, 11))
+        assert_eq(sent[1].intent, "line_intercept_lion_impale", "no match option: the first")
+    end)
+    it("sourceless: an entry goes on with no source (no caster, '?' in the lines, the handle as dedup key)", function()
+        local asked
+        local sent, logs, keys = run(line(nil, 900, -1600, 12), { sourceless = function(d) asked = d; return HOOK end })
+        assert_true(asked ~= nil and asked.handle == 12, "it is given the data")
+        assert_eq(#sent, 1); assert_eq(sent[1].intent, "line_intercept_pudge_meat_hook"); assert_true(sent[1].caster == nil)
+        assert_eq(sent[1].mod, "modifier_pudge_meat_hook")
+        assert_eq(keys.asked[1], "h:12"); assert_eq(keys.marked[1], "h:12")
+        assert_eq(find(logs, "line_projectile_intercepted").kv.src, "?")
+        assert_eq(find(logs, "olpc_entered").kv.src, "?")
+    end)
+    it("sourceless: nil or an error skips as before; no origin skips missing_geometry with '?'", function()
+        local sent, logs = run(line(nil, 900, -1600, 13), { sourceless = function() return nil end })
+        assert_eq(#sent, 0); assert_true(find(logs, "projectile_skip", "reason", "src_not_npc") ~= nil)
+        sent = run(line(nil, 900, -1600, 14), { sourceless = function() error("boom") end })
+        assert_eq(#sent, 0)
+        sent, logs = run({ velocity = V(-1600, 0), handle = 15 }, { sourceless = function() return HOOK end })
+        assert_eq(#sent, 0)
+        local l = find(logs, "projectile_skip", "reason", "missing_geometry")
+        assert_true(l ~= nil); assert_eq(l.kv.src, "?")
+    end)
+    it("sourceless: the handle's dedup mark holds the next event of the same line; the walk gate gets no source and the handle", function()
+        local sent, logs = run(line(nil, 900, -1600, 16), { sourceless = function() return HOOK end, block = "h:16" })
+        assert_eq(#sent, 0); assert_true(find(logs, "projectile_skip", "reason", "dedup_hit") ~= nil)
+        local ctx
+        sent = run(line(nil, 1500, -1600, 17), { sourceless = function() return HOOK end,
+                                                 walk_gate = function(c) ctx = c; return true, "w" end })
+        assert_eq(#sent, 0)
+        assert_true(ctx ~= nil and ctx.src == nil, "no source"); assert_eq(ctx.handle, 17)
+        sent = run(line(MI, 1500, -900, 18), { walk_gate = function(c) ctx = c; return true end })
+        assert_eq(ctx.handle, 18); assert_true(rawequal(ctx.src, MI))
+    end)
+    it("catalog_by_name: tried on name and fullName in lower case, for a hero not in the catalog and before sourceless", function()
+        local BYN = { { match = "Meathook", entry = HOOK } }
+        local sent = run(line(PU, 900, -1600, 19, "particles/pudge_MEATHOOK.vpcf"), { catalog_by_name = BYN })
+        assert_eq(#sent, 1); assert_eq(sent[1].intent, "line_intercept_pudge_meat_hook")
+        local d = line(PU, 900, -1600, 20, "x"); d.fullName = "pudge_meathook_chain"
+        sent = run(d, { catalog_by_name = BYN })
+        assert_eq(#sent, 1, "fullName")
+        local used_sourceless = false
+        sent = run(line(nil, 900, -1600, 21, "pudge_meathook"), { catalog_by_name = BYN,
+            sourceless = function() used_sourceless = true; return ARROW end })
+        assert_eq(sent[1].intent, "line_intercept_pudge_meat_hook"); assert_false(used_sourceless)
+        sent = run(line(PU, 900, -1600, 22, "pudge_other"), { catalog_by_name = BYN })
+        assert_eq(#sent, 0, "no name matches")
+        sent = run(line(PU, 900, -1600, 23, "pudge_meathook"), { catalog_by_name = {} })
+        assert_eq(#sent, 0, "an empty list")
+    end)
+end)
+
+describe("lib/threat_data - LINE_PROJECTILE_WIDE and LINE_PROJECTILE_BY_NAME (ledger L-043)", function()
+    local TD = require("lib.threat_data")
+    local HeroData = require("lib.hero_data")
+    local AbilityData = require("lib.ability_data")
+    local function tree_path(rel)
+        local p = package.searchpath("lib.threat_data", package.path)
+        return ((p and p:gsub("lib[/\\]threat_data%.lua$", "")) or "") .. rel
+    end
+    local function read(rel)
+        local f = io.open(tree_path(rel), "r")
+        if not f then return nil end
+        local s = f:read("a"); f:close()
+        return s
+    end
+    local W = TD.LINE_PROJECTILE_WIDE
+    it("five rows: Hoodwink, Mars, Lion, Nyx Assassin, Sand King; each key a hero and each ability that hero's", function()
+        local want = { npc_dota_hero_hoodwink = "hoodwink_sharpshooter", npc_dota_hero_mars = "mars_spear",
+                       npc_dota_hero_lion = "lion_impale", npc_dota_hero_nyx_assassin = "nyx_assassin_impale",
+                       npc_dota_hero_sand_king = "sandking_burrowstrike" }
+        local n = 0
+        for hero, row in pairs(W) do
+            n = n + 1
+            assert_eq(row.ability, want[hero], hero)
+            local h = HeroData.HEROES[hero]
+            assert_true(h ~= nil, hero .. " is a hero")
+            local has = false
+            for _, a in ipairs(h.abilities or {}) do if a == row.ability then has = true end end
+            assert_true(has, row.ability .. " is " .. hero .. "'s")
+        end
+        assert_eq(n, 5)
+    end)
+    it("each speed and width is the 7.42a value of its special (lib/ability_data)", function()
+        for hero, row in pairs(W) do
+            local a = AbilityData.ABILITIES[row.ability]
+            assert_true(a ~= nil and a.values ~= nil, row.ability)
+            assert_eq(a.values[row.speed_key], row.speed, hero .. " " .. row.speed_key)
+            assert_eq(a.values[row.width_key], row.hit_radius, hero .. " " .. row.width_key)
+        end
+    end)
+    it("against the game files: speed, width, and the Scepter speed where the files change it", function()
+        local kv = read("game_data/npc_abilities.json")
+        if not kv then
+            print("  SKIP  LINE_PROJECTILE_WIDE against the game files: game_data/ not present in this tree")
+            return
+        end
+        local function block(ab)
+            local a = kv:find('\n    "' .. ab .. '": {', 1, true)
+            assert_true(a ~= nil, ab .. " in the game files")
+            local b = kv:find('\n    "', a + 1, true) or #kv
+            return kv:sub(a, b)
+        end
+        local function value(blk, key)
+            local a = blk:find('"' .. key .. '": ', 1, true)
+            if not a then return nil end
+            local rest = blk:sub(a + #key + 4)
+            local plain = rest:match('^"([^"]*)"')
+            if plain then return tonumber(plain), nil end
+            local obj = rest:match('^(%b{})')
+            if not obj then return nil end
+            return tonumber(obj:match('"value": "([^"]*)"')), obj:match('"special_bonus_scepter": "([^"]*)"')
+        end
+        local n_scepter = 0
+        for hero, row in pairs(W) do
+            local blk = block(row.ability)
+            local sp, sc = value(blk, row.speed_key)
+            assert_eq(sp, row.speed, hero .. " speed")
+            local wd = value(blk, row.width_key)
+            assert_eq(wd, row.hit_radius, hero .. " width")
+            local want
+            if sc then
+                local pct = sc:match("^%+(%d+)%%$")
+                if pct then want = sp * (1 + tonumber(pct) / 100) else want = sp + tonumber(sc) end
+                n_scepter = n_scepter + 1
+            end
+            assert_eq(row.speed_scepter, want, hero .. " speed_scepter")
+        end
+        assert_eq(n_scepter, 2, "Sharpshooter and Burrowstrike")
+    end)
+    it("a threat_mod, where set, is a line_projectile row of THREATS_ON_SELF; Sharpshooter and Earth Spike have none yet", function()
+        for hero, row in pairs(W) do
+            if row.threat_mod ~= nil then
+                local t = TD.THREATS_ON_SELF[row.threat_mod]
+                assert_true(t ~= nil, row.threat_mod)
+                assert_eq(t.role, "line_projectile", row.threat_mod)
+                assert_eq(TD.ABILITY_TO_THREAT[row.ability], row.threat_mod, row.ability)
+            end
+        end
+        assert_true(W.npc_dota_hero_hoodwink.threat_mod == nil)
+        assert_true(W.npc_dota_hero_lion.threat_mod == nil)
+    end)
+    it("LINE_PROJECTILE_BY_NAME is an empty list", function()
+        assert_true(type(TD.LINE_PROJECTILE_BY_NAME) == "table")
+        assert_eq(next(TD.LINE_PROJECTILE_BY_NAME), nil)
+    end)
+    it("LINE_PROJECTILE_INTERCEPTS is unchanged: the same four rows, three fields each (control)", function()
+        local want = {
+            npc_dota_hero_pudge      = { "pudge_meat_hook", "modifier_pudge_meat_hook", 130 },
+            npc_dota_hero_mirana     = { "mirana_arrow", "modifier_mirana_arrow", 115 },
+            npc_dota_hero_magnataur  = { "magnataur_skewer", "modifier_magnataur_skewer", 125 },
+            npc_dota_hero_rattletrap = { "rattletrap_hookshot", "modifier_rattletrap_hookshot", 125 },
+        }
+        local n = 0
+        for hero, row in pairs(TD.LINE_PROJECTILE_INTERCEPTS) do
+            n = n + 1
+            local w = want[hero]
+            assert_true(w ~= nil, hero)
+            assert_eq(row.ability, w[1]); assert_eq(row.threat_mod, w[2]); assert_eq(row.hit_radius, w[3])
+            local f = 0
+            for _ in pairs(row) do f = f + 1 end
+            assert_eq(f, 3, hero .. " fields")
+        end
+        assert_eq(n, 4)
+    end)
+end)
+
+describe("lib/anim - casts made as gestures (ledger L-044)", function()
+    local Anim = require("lib.anim")
+    local function world(fn)
+        local saved = { IST = Entity.IsSameTeam, PIR = NPC.IsPositionInRange, FRA = NPC.FindRotationAngle,
+                        H = Heroes, GL = Heroes and Heroes.GetLocal, GUN = NPC.GetUnitName,
+                        GFC = GlobalVars.GetFrameCount, GCT = GlobalVars.GetCurTime, GI = Entity.GetIndex,
+                        LG = Log, LW = Log and Log.Write }
+        Entity.IsSameTeam = function(a, b) return a.team == b.team end
+        NPC.IsPositionInRange = function(c, pos, r)
+            return math.sqrt((c.pos.x - pos.x) ^ 2 + (c.pos.y - pos.y) ^ 2) <= r
+        end
+        NPC.FindRotationAngle = function(c, pos) return math.atan(pos.y - c.pos.y, pos.x - c.pos.x) end
+        NPC.GetUnitName = function(u) return u.name end
+        Entity.GetIndex = function(e) return e.idx end
+        local fc = 50000
+        GlobalVars.GetFrameCount = function() fc = fc + 1; return fc end
+        local logged = {}
+        Log = Log or {}
+        Log.Write = function(s) logged[#logged + 1] = s end
+        local W = { t = 100.0, logged = logged }
+        GlobalVars.GetCurTime = function() return W.t end
+        local ok, err = pcall(fn, W)
+        Entity.IsSameTeam, NPC.IsPositionInRange, NPC.FindRotationAngle = saved.IST, saved.PIR, saved.FRA
+        Heroes = saved.H
+        if Heroes then Heroes.GetLocal = saved.GL end
+        NPC.GetUnitName, GlobalVars.GetFrameCount, GlobalVars.GetCurTime = saved.GUN, saved.GFC, saved.GCT
+        Entity.GetIndex = saved.GI
+        Log = saved.LG
+        if Log then Log.Write = saved.LW end
+        if not ok then error(err, 0) end
+    end
+    local me = { team = 2, pos = { x = 250, y = 0 }, idx = 1 }
+    local function scene(role)
+        Heroes = Heroes or {}
+        Heroes.GetLocal = function() return me end
+        local u = { name = "npc_dota_hero_l044_" .. role, team = 3, pos = { x = 0, y = 0 }, idx = 60 }
+        Anim.RegisterMap(u.name, {
+            [9101] = { ability = "l044_call", role = role, instant_target = true, range = 350 },
+            [9102] = { ability = "l044_facing", role = role, range = 1000 },
+            ["l044_seq"] = { ability = "l044_by_seq", role = role, instant_target = true, range = 350 },
+            [9104] = false,
+        })
+        local got = {}
+        Anim.Subscribe(role, function(ev) got[#got + 1] = ev end)
+        return u, got
+    end
+    it("control: Wire without the option chains no gesture callback, and keeps one already there", function()
+        world(function()
+            local cb = {}
+            Anim.Wire(cb)
+            assert_eq(cb.OnUnitAddGesture, nil, "no gesture chain")
+            assert_true(type(cb.OnUnitAnimation) == "function" and type(cb.OnParticleCreate) == "function")
+            local mine = function() end
+            local cb2 = { OnUnitAddGesture = mine }
+            Anim.Wire(cb2, {})
+            assert_true(rawequal(cb2.OnUnitAddGesture, mine), "an empty opts table changes nothing")
+            local cb3 = { OnUnitAddGesture = mine }
+            Anim.Wire(cb3, { gestures = false })
+            assert_true(rawequal(cb3.OnUnitAddGesture, mine), "gestures = false changes nothing")
+        end)
+    end)
+    it("with { gestures = true }: a mapped gesture dispatches once, gesture = true, range and target_self as an animation's", function()
+        world(function(W)
+            local u, got = scene("l044_a")
+            local order = {}
+            local cb = { OnUnitAddGesture = function() order[#order + 1] = "hers" end }
+            Anim.Wire(cb, { gestures = true })
+            cb.OnUnitAddGesture({ npc = u, activity = 9101, sequenceName = "x", slot = 0 })
+            assert_eq(#got, 1)
+            assert_eq(got[1].ability_name, "l044_call")
+            assert_eq(got[1].role, "l044_a")
+            assert_eq(got[1].gesture, true)
+            assert_eq(got[1].range, 350)
+            assert_eq(got[1].instant_target, true)
+            assert_true(got[1].target_self, "250 from him, within 350, no facing test")
+            assert_true(rawequal(got[1].caster, u))
+            assert_eq(got[1].raw.activity, 9101)
+            assert_eq(order[1], "hers", "a callback already there runs first")
+            W.t = W.t + 1
+            cb.OnUnitAddGesture({ npc = u, activity = 9102 })
+            assert_eq(#got, 2)
+            assert_true(got[2].target_self, "he faces +x and she is in front, within 1,000")
+        end)
+    end)
+    it("by sequence name; a false entry, an unmapped unit and the local hero's own gesture dispatch nothing", function()
+        world(function(W)
+            local u, got = scene("l044_b")
+            local cb = {}
+            Anim.Wire(cb, { gestures = true })
+            cb.OnUnitAddGesture({ npc = u, activity = 7777, sequenceName = "l044_seq" })
+            assert_eq(#got, 1)
+            assert_eq(got[1].ability_name, "l044_by_seq")
+            W.t = W.t + 1
+            cb.OnUnitAddGesture({ npc = u, activity = 9104 })
+            cb.OnUnitAddGesture({ npc = { name = "npc_dota_hero_l044_nomap", team = 3, pos = u.pos, idx = 61 }, activity = 9101 })
+            cb.OnUnitAddGesture({ npc = me, activity = 9101 })
+            cb.OnUnitAddGesture({ activity = 9101 })
+            cb.OnUnitAddGesture(nil)
+            assert_eq(#got, 1, "nothing more")
+        end)
+    end)
+    it("one cast seen as an animation and as a gesture gives one event; again after 0.3 s gives a second", function()
+        world(function(W)
+            local u, got = scene("l044_c")
+            local cb = {}
+            Anim.Wire(cb, { gestures = true })
+            Anim.OnUnitAnimation_handler({ unit = u, activity = 9101 })
+            assert_eq(#got, 1)
+            assert_eq(got[1].gesture, nil, "the animation's event has no gesture field")
+            assert_eq(Anim.GESTURE_DEDUP_S, 0.3)
+            W.t = W.t + 0.2
+            cb.OnUnitAddGesture({ npc = u, activity = 9101 })
+            assert_eq(#got, 1, "the gesture 0.2 s after the animation is the same cast")
+            W.t = W.t + 0.25
+            cb.OnUnitAddGesture({ npc = u, activity = 9101 })
+            assert_eq(#got, 2, "0.45 s after the last dispatch (the animation): a new cast")
+            assert_eq(got[2].gesture, true)
+            W.t = W.t + 0.1
+            cb.OnUnitAddGesture({ npc = u, activity = 9101 })
+            assert_eq(#got, 2, "0.1 s after the gesture's own dispatch: dropped")
+            W.t = W.t + 0.1
+            Anim.OnUnitAnimation_handler({ unit = u, activity = 9101 })
+            assert_eq(#got, 3, "the animation path does not check: it fires as before")
+        end)
+    end)
+    it("an error in the gesture body is caught and logged, not thrown", function()
+        world(function(W)
+            local u = scene("l044_d")
+            local cb = {}
+            Anim.Wire(cb, { gestures = true })
+            NPC.GetUnitName = function() error("l044 boom") end
+            local ok = pcall(cb.OnUnitAddGesture, { npc = u, activity = 9101 })
+            assert_true(ok, "no error escapes")
+            local found = false
+            for _, l in ipairs(W.logged) do if l:find("gesture handler error", 1, true) then found = true end end
+            assert_true(found, "a log line")
+        end)
+    end)
+end)
+
+describe("lib/threat_data - Global Silence, Scythe of Vyse, Earth Spike's landed stun and three marks (ledger L-045)", function()
+    local TD = require("lib.threat_data")
+    local GS, VY, ES = "modifier_silencer_global_silence", "modifier_sheepstick_debuff", "modifier_lion_impale"
+    local MARKS = { "modifier_tusk_snowball_visible", "modifier_sniper_headshot_slow", "modifier_sniper_headshot_knockback" }
+    local function kept(m)
+        local out = {}
+        for _, s in ipairs(TD.CATEGORY_CHAINS[TD.CategoryOf(m)] or {}) do
+            if TD.SaveCounters(s, m) then out[#out + 1] = s end
+        end
+        return table.concat(out, ",")
+    end
+    local function counters(m) return table.concat(TD.THREAT_COUNTER[m] or {}, ",") end
+    it("(control) Death Prophet's landed silence and Fissure's landed stun are as L-022 filed them", function()
+        local dp = "modifier_deathprophet_silence_debuff"
+        assert_eq(TD.CategoryOrNil(dp), "targeted_disable")
+        assert_eq(TD.THREAT_SEVERITY[dp], "low")
+        assert_eq(kept(dp), "item_cyclone,item_wind_waker,item_manta,item_disperser,item_black_king_bar")
+        assert_eq(TD.CategoryOrNil("modifier_earthshaker_fissure_stun"), "line_projectile")
+        assert_eq(TD.ABILITY_TO_THREAT.lion_impale, nil, "Earth Spike's cast animation resolves no row")
+    end)
+    it("Global Silence as it lands: a silence row, read by its ability, low, dispelled (spell immunity does not stop it)", function()
+        assert_eq(TD.THREATS_ON_SELF[GS] and TD.THREATS_ON_SELF[GS].role, "silence_on_me")
+        assert_eq(TD.THREATS_ON_SELF[GS].save, "bkb_or_dispel")
+        assert_eq(TD.THREATS_ON_SELF[GS].breaks_channel, nil, "no tag, as Death Prophet's and Last Word's rows")
+        assert_eq(TD.ABILITY_TO_THREAT.silencer_global_silence, GS)
+        assert_eq(TD.CategoryOrNil(GS), "targeted_disable")
+        assert_eq(TD.THREAT_SEVERITY[GS], "low")
+        assert_eq(counters(GS), "dispel_basic,dispel_strong", "no magic_immune: it pierces")
+        assert_eq(kept(GS), "item_cyclone,item_wind_waker,item_manta,item_disperser,item_black_king_bar")
+        assert_false(TD.SaveCounters("item_lotus_orb", GS), "nothing to reflect")
+        assert_eq(TD.BKB_FULLY_BLOCKS[GS], nil, "an active BKB does not block it")
+    end)
+    it("lib/channel_gate's default rule does not count Global Silence (no tag); the breaks_channel rule does, as before", function()
+        local CG = require("lib.channel_gate")
+        local AD = require("lib.ability_data")
+        local function names(list)
+            local out = {}
+            for _, b in ipairs(list or {}) do out[#out + 1] = b.ability end
+            return table.concat(out, ",")
+        end
+        assert_eq(names(CG.Breakers({ "silencer_global_silence", "lion_impale" }, AD, TD)), "")
+        assert_true(names(CG.Breakers({ "silencer_global_silence" }, AD, TD, { rule = "breaks_channel" }))
+                    :find("silencer_global_silence", 1, true) ~= nil)
+        assert_eq(TD.THREATS_ON_SELF[GS].role, "silence_on_me", "the row must exist for this test to mean anything")
+    end)
+    it("Scythe of Vyse: a hex row like Lion's, at impact (no cast point: no Lotus kind), Manta cannot remove it", function()
+        assert_eq(TD.THREATS_ON_SELF[VY] and TD.THREATS_ON_SELF[VY].role, "hard_disable")
+        assert_eq(TD.THREATS_ON_SELF[VY].save, TD.THREATS_ON_SELF.modifier_lion_voodoo.save)
+        assert_eq(TD.CategoryOrNil(VY), "targeted_disable")
+        assert_eq(TD.THREAT_SEVERITY[VY], "medium")
+        assert_eq(TD.BKB_FULLY_BLOCKS[VY], true)
+        assert_eq(TD.THREAT_PROFILE[VY].timing, "at_impact")
+        assert_eq(counters(VY), "invuln,magic_immune,dispel_strong")
+        assert_false(TD.SaveCounters("item_lotus_orb", VY))
+        assert_false(TD.SaveCounters("item_manta", VY), "a basic dispel does not end a hex")
+        assert_eq(kept(VY), "item_cyclone,item_wind_waker,item_disperser,item_black_king_bar")
+    end)
+    it("Earth Spike's landed stun: filed like Fissure's landed stun (row, category, severity, counters)", function()
+        local fs = "modifier_earthshaker_fissure_stun"
+        assert_eq(TD.THREATS_ON_SELF[ES] and TD.THREATS_ON_SELF[ES].role, TD.THREATS_ON_SELF[fs].role)
+        assert_eq(TD.THREATS_ON_SELF[ES].save, TD.THREATS_ON_SELF[fs].save)
+        assert_eq(TD.CategoryOrNil(ES), "line_projectile")
+        assert_eq(TD.THREAT_SEVERITY[ES], TD.THREAT_SEVERITY[fs])
+        assert_eq(counters(ES), counters(fs))
+        assert_eq(kept(ES), kept(fs))
+        assert_eq(TD.ABILITY_TO_THREAT.lion_impale, nil)
+    end)
+    it("the three marks are informational, kiting_slow and low, and no save counters them (Tinker dispatches such rows)", function()
+        local tinker_default = { "item_wind_waker", "item_cyclone", "item_lotus_orb", "item_manta", "item_glimmer_cape",
+            "item_invis_sword", "item_silver_edge", "item_hurricane_pike", "item_force_staff", "item_black_king_bar" }
+        for _, m in ipairs(MARKS) do
+            assert_eq(TD.THREATS_ON_SELF[m] and TD.THREATS_ON_SELF[m].save, "informational", m)
+            assert_eq(TD.CategoryOrNil(m), "kiting_slow", m)
+            assert_eq(TD.THREAT_SEVERITY[m], "low", m)
+            assert_true(type(TD.THREAT_COUNTER[m]) == "table" and #TD.THREAT_COUNTER[m] == 0, m .. ": an empty list, not nil")
+            for _, s in ipairs(tinker_default) do assert_false(TD.SaveCounters(s, m), m .. " " .. s) end
+            assert_eq(TD.ABILITY_TO_THREAT[m:gsub("^modifier_", "")], nil, m)
+        end
+    end)
+    it("no new profile is lethal (lib/hero_value unchanged) and every new row has a note naming L-045", function()
+        for _, m in ipairs({ GS, VY, ES, MARKS[1], MARKS[2], MARKS[3] }) do
+            local p = TD.THREAT_PROFILE[m]
+            assert_true(p ~= nil, m)
+            assert_eq(p.severity, "survivable", m)
+            assert_true(type(p.note) == "string" and p.note:find("L-045", 1, true) ~= nil, m)
+        end
+    end)
+end)
+
+describe("lib/defense - no item save while the hero cannot use items (ledger L-046)", function()
+    local Defense = require("lib.defense")
+    local function mk(opts)
+        opts = opts or {}
+        local fired, logs = {}, {}
+        local function fe(name, short)
+            return { short = short, fire = function() fired[#fired + 1] = name; return true end }
+        end
+        local d = Defense.New {
+            anim_save_overrides = {}, hero_save_overrides = {}, patched_recommended = {},
+            category_chains = {}, default_chain = opts.chain or { "item_manta", "hero_q", "item_black_king_bar" },
+            save_fire = { item_manta = fe("item_manta", "manta"), hero_q = fe("hero_q", "q"),
+                          item_black_king_bar = fe("item_black_king_bar", "bkb"),
+                          item_glimmer_cape = fe("item_glimmer_cape", "glimmer") },
+            ability_saves = { hero_q = true },
+            self_displacement_saves = {},
+            save_is_ready = function() return true end,
+            self_can_cast_abilities = function() return opts.cast ~= false end,
+            self_can_use_items = opts.items,
+            TD = { SeverityOf = function() return "medium" end },
+            threats_on_self = {},
+            reaction_window = 0, reserve_skip_floor = -20, concurrent_penalty = 15,
+            throttle_state = {}, armed_threats = {},
+            now = function() return 10 end,
+            tlog = function(_, ev, kv)
+                logs[#logs + 1] = ev .. ":" .. tostring(kv and kv.reason) .. ":" .. tostring(kv and kv.save)
+            end,
+            defense_enabled = function() return true end,
+            entity_index = function(e) return e end,
+            self_npc = function() return 1 end,
+        }
+        return d, fired, logs
+    end
+    local function has(logs, s)
+        for _, l in ipairs(logs) do if l == s then return true end end
+        return false
+    end
+    it("(control) without the option the walk fires the chain's head, an item", function()
+        local d, fired = mk({})
+        assert_true(d:Dispatch("l046", "modifier_l046", 2, 1))
+        assert_eq(table.concat(fired, ","), "item_manta")
+    end)
+    it("answering false: every item is skipped (items_unusable), an ability save still fires", function()
+        local d, fired, logs = mk({ items = function() return false end })
+        assert_true(d:Dispatch("l046", "modifier_l046", 2, 1))
+        assert_eq(table.concat(fired, ","), "hero_q")
+        assert_true(has(logs, "save_chain_skip:items_unusable:manta"), table.concat(logs, " | "))
+    end)
+    it("answering false with her spells muted too: nothing fires, the walk ends with no save", function()
+        local d, fired, logs = mk({ items = function() return false end, cast = false })
+        assert_false(d:Dispatch("l046", "modifier_l046", 2, 1))
+        assert_eq(#fired, 0)
+        assert_true(has(logs, "save_chain_skip:items_unusable:bkb"), table.concat(logs, " | "))
+        assert_true(has(logs, "save_chain_skip:ability_muted:hero_q"), table.concat(logs, " | "))
+        assert_true(has(logs, "no_effective_save_for_threat:nil:nil"), table.concat(logs, " | "))
+    end)
+    it("asked once per walk; true, nil or an error count as usable", function()
+        local n = 0
+        local d, fired = mk({ items = function() n = n + 1; return true end })
+        assert_true(d:Dispatch("l046", "modifier_l046", 2, 1))
+        assert_eq(table.concat(fired, ","), "item_manta")
+        assert_eq(n, 1, "asked once")
+        local d2, f2 = mk({ items = function() return nil end, chain = { "item_black_king_bar" } })
+        assert_true(d2:Dispatch("l046", "modifier_l046", 2, 1))
+        assert_eq(table.concat(f2, ","), "item_black_king_bar")
+        local n3 = 0
+        local d3, f3 = mk({ items = function() n3 = n3 + 1; error("l046 boom") end })
+        assert_true(d3:Dispatch("l046", "modifier_l046", 2, 1))
+        assert_eq(table.concat(f3, ","), "item_manta", "an error counts as usable")
+        assert_eq(n3, 1)
+    end)
+    it("an ally walk is a walk too; a thunk is not asked", function()
+        local n = 0
+        local d, fired, logs = mk({ items = function() n = n + 1; return false end })
+        assert_false(d:DispatchAlly("l046_ally", "modifier_l046", 2, 3, nil, { "item_glimmer_cape" }))
+        assert_eq(#fired, 0)
+        assert_true(has(logs, "save_chain_skip:items_unusable:glimmer"), table.concat(logs, " | "))
+        assert_eq(n, 1)
+        local d2 = mk({ items = function() n = n + 1; return false end })
+        local thunk_ran = false
+        assert_true(d2:DispatchAlly("l046_ally", "modifier_l046b", 2, 3, function() thunk_ran = true; return true end))
+        assert_true(thunk_ran)
+        assert_eq(n, 1, "the thunk branch does not ask")
+    end)
+end)
+
+-- Sniper/Sniper.lua static checks. Nothing here runs the brain: the file is
+-- compiled (globals lint) or read as text (reload list), never executed. Both
+-- blocks skip when the file is not in the tree, so they can sit in any repo
+-- that shares this runner.
+--
+-- The globals lint. In Lua 5.4 every read or write of a global compiles to a
+-- GETTABUP or SETTABUP on the upvalue named _ENV, so the compiled function is
+-- a complete list of the globals a file touches, with their lines. A local
+-- used above its own `local` line compiles to exactly that kind of read: the
+-- name is not in scope yet, so Lua looks it up as a global and gets nil. The
+-- channel-break grenade of v6.15.277 lost its placement that way (SAVE_FIRE),
+-- and nothing failed loudly. Reading the bytecode needs no external tool;
+-- `luac5.4 -l -l -p Sniper/Sniper.lua` prints the same facts for a look by hand.
+
+-- Every global that a compiled Lua 5.4 function reads or writes, as
+-- { name, write, line }. It walks the string.dump format of ldump.c.
+local function lua54_globals(fn)
+    local s, pos = string.dump(fn), 1
+    local function byte() pos = pos + 1; return s:byte(pos - 1) end
+    -- Sizes are stored 7 bits per byte, high bits first, and the last byte
+    -- has its top bit set (dumpSize in ldump.c).
+    local function size()
+        local x, b = 0, nil
+        repeat b = byte(); x = (x << 7) | (b & 0x7f) until b & 0x80 ~= 0
+        return x
+    end
+    local function str()
+        local n = size()                     -- length + 1, or 0 for "no string"
+        if n == 0 then return nil end
+        pos = pos + n - 1
+        return s:sub(pos - n + 1, pos - 1)
+    end
+
+    assert(s:sub(1, 4) == "\27Lua" and s:byte(5) == 0x54, "not a Lua 5.4 binary chunk")
+    pos = 13                                 -- past signature, version, format, LUAC_DATA
+    local isize, intsize, numsize = byte(), byte(), byte()
+    assert(isize == 4, "unexpected instruction size " .. tostring(isize))
+    local ifmt = (s:byte(pos) == 0x78) and "<I4" or ">I4"   -- LUAC_INT 0x5678 shows the byte order
+    pos = pos + intsize + numsize + 1        -- LUAC_INT, LUAC_NUM, main upvalue count
+
+    local found = {}
+    local function proto()
+        str()                                -- source; nil when it is the parent's
+        local linedefined = size()
+        size()                               -- lastlinedefined
+        pos = pos + 3                        -- numparams, is_vararg, maxstacksize
+        local code = {}
+        for i = 1, size() do code[i] = string.unpack(ifmt, s, pos); pos = pos + 4 end
+        local k = {}
+        for i = 1, size() do
+            local tag = byte()
+            if tag == 3 then pos = pos + intsize           -- integer
+            elseif tag == 19 then pos = pos + numsize      -- float
+            elseif tag == 4 or tag == 20 then k[i] = str() -- short or long string
+            end                                            -- nil, false, true: no payload
+        end
+        local nups = size()                  -- read the count first: `pos + 3 * size()`
+        pos = pos + 3 * nups                 -- would add to the old pos. instack, idx, kind
+        for _ = 1, size() do proto() end     -- nested functions come before the debug info
+        local nli = size()
+        local li0 = pos                      -- lineinfo[0]: signed line deltas, one per pc
+        pos = pos + nli
+        local abs = {}                       -- absolute anchors for long jumps
+        for i = 1, size() do
+            local apc = size()
+            abs[i] = { pc = apc, line = size() }
+        end
+        for _ = 1, size() do str(); size(); size() end     -- locals: name, startpc, endpc
+        local upname = {}
+        for i = 0, size() - 1 do upname[i] = str() end
+
+        local function line_at(pc)           -- luaG_getfuncline, pc counted from 0
+            local basepc, line = -1, linedefined
+            for _, a in ipairs(abs) do
+                if a.pc <= pc then basepc, line = a.pc, a.line else break end
+            end
+            for p = basepc + 1, pc do
+                local d = s:byte(li0 + p)
+                line = line + ((d >= 128) and (d - 256) or d)
+            end
+            return line
+        end
+
+        for pc = 0, #code - 1 do
+            local ins = code[pc + 1]
+            local op = ins & 0x7f
+            if op == 11 or op == 15 then     -- OP_GETTABUP, OP_SETTABUP
+                local a, b, c = (ins >> 7) & 0xff, (ins >> 16) & 0xff, (ins >> 24) & 0xff
+                local up, key = b, k[c + 1]  -- GETTABUP: R[A] := UpValue[B][K[C]]
+                if op == 15 then up, key = a, k[b + 1] end   -- SETTABUP: UpValue[A][K[B]] := RK(C)
+                if upname[up] == "_ENV" and type(key) == "string" then
+                    found[#found + 1] = { name = key, write = (op == 15), line = line_at(pc) }
+                end
+            end
+        end
+    end
+    proto()
+    return found
+end
+
+describe("Sniper/Sniper.lua - globals lint", function()
+    if _VERSION ~= "Lua 5.4" then
+        print("  SKIP  globals lint: it reads Lua 5.4 bytecode and this is " .. _VERSION)
+        return
+    end
+    it("the bytecode reader finds a read, a write and their lines (self-test)", function()
+        -- Without this the lint could read nothing and still pass. The last
+        -- function ends on a <const> upvalue, whose kind byte is not zero, so
+        -- a reader that skips the upvalue list wrongly loses its place there.
+        local fn = assert(load("local a = 1\nb = a + c\nlocal function f() return d end\n"
+            .. "local t <const> = {}\nlocal function h() return e, t end\n"))
+        local got = {}
+        for _, g in ipairs(lua54_globals(fn)) do
+            got[#got + 1] = (g.write and "set " or "get ") .. g.name .. ":" .. g.line
+        end
+        table.sort(got)
+        assert_eq(table.concat(got, ","), "get c:2,get d:3,get e:5,set b:2")
+    end)
+
+    local f = io.open("Sniper/Sniper.lua", "rb")
+    if not f then
+        print("  SKIP  globals lint: Sniper/Sniper.lua not present in this tree")
+        return
+    end
+    f:close()
+    local fn, err = loadfile("Sniper/Sniper.lua")
+    it("Sniper.lua compiles", function()
+        assert_true(fn ~= nil, tostring(err))
+    end)
+    if not fn then return end
+    local used = lua54_globals(fn)
+
+    local LUA = {}   -- the Lua 5.4 standard globals
+    for n in ([[_G _VERSION assert collectgarbage coroutine debug dofile error getmetatable
+        io ipairs load loadfile math next os package pairs pcall print rawequal rawget rawlen
+        rawset require select setmetatable string table tonumber tostring type utf8 warn
+        xpcall]]):gmatch("%S+") do LUA[n] = true end
+    local ENGINE = {}   -- what UCZone provides: its API index (2026-11-06) and Globals.lua
+    for n in ([[Abilities Ability Angle Bottle Camp Camps Chat ChatAPI Chronos Color ConVar
+        Config Courier Couriers CustomEntities DrunkenBrawler Engine Entities Entity Enum Event
+        FogOfWar GC Gc GameLocalizer GameRules GlobalVars GridNav HTTP Http Hero Heroes Humanizer
+        Input Item LinearProjectiles Localizer Log Logger Menu MiniMap Modifier Modifiers NPC NPCs
+        NetChannel Panorama Particle PhysicalItem PhysicalItems Player Players PowerTreads Protobuf
+        Render Renderer Rune Runes Steam SteamAPI StringBuilder TargetProjectiles TempTrees
+        TierToken Tower Towers Tree Trees Utils Vambrace Vec2 Vector VectorCenter Vertex World
+        chronos protobuf]]):gmatch("%S+") do ENGINE[n] = true end
+    -- Globals the file touches today on purpose or through a known bug. The
+    -- list only shrinks: once a fix removes a name, the last test below asks
+    -- for its entry to go as well.
+    local KNOWN = {
+        SAVE_FIRE = "read above its local line, so always nil: the channel-break grenade "
+            .. "falls back to the raw cast",
+        effective_attack_range  = "global on purpose, to spare a main-chunk local",
+        effective_cast_range    = "global on purpose, to spare a main-chunk local",
+        effective_spell_amp_pct = "global on purpose, to spare a main-chunk local",
+    }
+
+    it("writes no global outside the known list", function()
+        local bad = {}
+        for _, g in ipairs(used) do
+            if g.write and not KNOWN[g.name] then bad[#bad + 1] = g.name .. ":" .. g.line end
+        end
+        assert_eq(#bad, 0, "new global written (make it a local or a state field): "
+            .. table.concat(bad, ", "))
+    end)
+    it("reads only Lua and engine globals, or a known one", function()
+        local bad = {}
+        for _, g in ipairs(used) do
+            if not g.write and not (LUA[g.name] or ENGINE[g.name] or KNOWN[g.name]) then
+                bad[#bad + 1] = g.name .. ":" .. g.line
+            end
+        end
+        assert_eq(#bad, 0, "global read that nobody defines (a local used above its "
+            .. "declaration?): " .. table.concat(bad, ", "))
+    end)
+    it("every known entry still occurs (delete the entries a fix has cleared)", function()
+        local seen = {}
+        for _, g in ipairs(used) do seen[g.name] = true end
+        local gone = {}
+        for name in pairs(KNOWN) do
+            if not seen[name] then gone[#gone + 1] = name end
+        end
+        table.sort(gone)
+        assert_eq(#gone, 0, "no longer a global, remove from KNOWN: " .. table.concat(gone, ", "))
+    end)
+end)
+
+describe("Sniper/Sniper.lua - lib reload list", function()
+    -- Since v6.15.281 the file clears package.loaded for its libs before it
+    -- requires them, so a script reload picks up a lib edit. This keeps the
+    -- list honest: a new require that is not on it would quietly keep its
+    -- old copy across a reload.
+    local f = io.open("Sniper/Sniper.lua", "rb")
+    if not f then
+        print("  SKIP  reload list: Sniper/Sniper.lua not present in this tree")
+        return
+    end
+    local src = f:read("a"); f:close()
+    local cleared, clear_line, requires = {}, nil, {}
+    local in_list, n = false, 0
+    for line in src:gmatch("[^\n]*") do
+        n = n + 1
+        local code = line:gsub("%-%-.*$", "")
+        if not clear_line and code:find("^%s*if%s+package%s+and%s+package%.loaded%s+then") then
+            clear_line, in_list = n, true
+        end
+        if in_list then
+            for name in code:gmatch('"(lib%.[%w_]+)"') do cleared[name] = true end
+            if code:find("do%s*$") then in_list = false end
+        end
+        for name in code:gmatch('require%s*%(?%s*["\'](lib%.[%w_]+)["\']') do
+            requires[#requires + 1] = { name = name, line = n }
+        end
+    end
+    it("clears every required lib before the first require, except lib.signal", function()
+        assert_true(clear_line ~= nil, "no package.loaded block found")
+        assert_true(#requires > 0, "no require found: the text scan is broken")
+        local missing = {}
+        for _, r in ipairs(requires) do
+            assert_true(r.line > clear_line, r.name .. " is required at line " .. r.line
+                .. ", above the clear at line " .. clear_line)
+            if r.name ~= "lib.signal" and not cleared[r.name] then
+                missing[#missing + 1] = r.name
+            end
+        end
+        assert_eq(#missing, 0, "required but not cleared: " .. table.concat(missing, ", "))
+    end)
+    it("keeps lib.signal (the registry other scripts share) and clears lib.item_data", function()
+        assert_false(cleared["lib.signal"], "lib.signal must stay loaded")
+        assert_true(cleared["lib.item_data"], "lib.threat_data reads lib.item_data at load")
     end)
 end)
 

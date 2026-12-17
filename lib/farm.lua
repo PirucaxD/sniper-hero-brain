@@ -287,7 +287,7 @@ end
 ---     them (A inside [0,4] hands off to B inside [2,6] = a 6s "dwell" nobody
 ---     served), which is routine traffic on path-adjacent camps.
 --- Identity comes from h.id or h.e (the caller's entity); the run restarts when
---- the owner changes, and a hero already owning the run keeps it against any
+--- the author changes, and a hero already owning the run keeps it against any
 --- passer-by. Confirming RETIRES the run, so no latch survives to go stale across
 --- the camp's respawn (the caller has already retired the camp itself).
 --- Pure: the caller supplies positions ({x=,y=,id=/e=}), camps ({key=,cx=,cy=}),

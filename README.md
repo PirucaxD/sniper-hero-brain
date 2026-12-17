@@ -211,6 +211,7 @@ Sniper/
   Sniper.lua            the brain (one file, ~10k lines)
   LIQUIPEDIA_REF.md     Sniper ability reference (cast points, ranges, CDs)
 lib/                    shared Lua libraries (see "The library set")
+probes/                 lobby measuring scripts, not part of the brain
 tools/                  KV-data generators + log/test tooling
 COMBO_PATTERN.md        the offensive combo/sequence dispatch pattern
 DEFENSE_PATTERN.md      the defensive save-layer pattern
@@ -309,17 +310,24 @@ plain locals; it is not a style choice, it is the only thing that compiles.
 
 ## The library set
 
-The brain sits on a set of hero-agnostic Lua libraries in `lib/`. They split
-into tiers.
+The brain sits on a set of hero-agnostic Lua libraries in `lib/`. The
+folder is a whole copy of the shared lib kept in the Bex & Bogg brain's
+repository (`PirucaxD/bex-hero-brain`). A lib change is made there first and
+then copied here whole, so every brain runs the same code; a fix made only
+in this copy would be lost on the next sync.
 
-**Tier 1, event plumbing:** `order` (one validated chokepoint for every
-order, with queue dedup), `damage` (recent-damage feed and kill math),
-`anim` (enemy animation -> "they cast X" events), `target` (composable unit
-predicates).
+Sniper loads nine of the modules:
 
-**Tier 2, reasoning and data:** `threat_data` (the threat / save-kind
-catalog), `save_select` (which save actually counters which threat),
-`geometry`, `signal`, `npc`, `dedup`, `timing`.
+**Event plumbing:** `order` (one validated chokepoint for every order, with
+queue dedup), `damage` (recent-damage feed and kill math), `anim` (enemy
+animation -> "they cast X" events), `target` (composable unit predicates).
+
+**Reasoning and helpers:** `threat_data` (the threat / save-kind catalog;
+it reads `item_data` when it loads), `geometry`, `signal`, `npc`, `dedup`.
+
+The rest of the folder (`aim`, `ally_saves`, `armed`, `defense`, `escape`,
+`hud`, `projectiles`, `timing` and others) serves the other brains and
+ships with the copy. Sniper does not load those yet.
 
 **The KV-data libraries:** `item_data`, `ability_data`, `unit_data`,
 `hero_data`. These are pure static reference, *generated* from Valve's KV
@@ -355,8 +363,14 @@ play a bot match, read the log.
 - **Syntax check:** `luac.exe -p Sniper.lua`. Pure-data libs can also be
   exec-tested out of game with `lua.exe` and a `package.path` pointing at
   the repo.
+- **Offline tests:** `lua5.4 tools/run_tests.lua` from the repository root.
+  It tests the libs against stubbed engine calls and lints `Sniper.lua` for
+  stray globals; see `tools/README.md`.
 - **Deploy:** copy `Sniper.lua` (and changed libs) into the framework
-  script directory. Source and runtime must stay identical.
+  script directory. Source and runtime must stay identical. Lua caches every
+  module it loads, so the top of `Sniper.lua` clears its libs from that
+  cache first: a script reload then picks up a lib edit without restarting
+  Dota. `lib.signal` is the exception, since the brains share its registry.
 
 ### The version banner
 

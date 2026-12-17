@@ -63,7 +63,7 @@ Map._nearest       = _nearest
 
 -- ---- camps (R1 occupancy) ------------------------------------------------
 
----Center of a camp (box midpoint).
+---Center of a camp (box midpoint), or nil when the camp has no box.
 function Map.CampCenter(camp)
     return _center_of_box(Camp.GetCampBox(camp))
 end
@@ -75,22 +75,20 @@ function Map.CampKey(c)
 end
 
 local function _camp_desc(c)
-    return { camp = c, center = Map.CampCenter(c), type = Camp.GetType(c), box = Camp.GetCampBox(c) }
+    local box = Camp.GetCampBox(c)          -- documented `{min,max} | nil` (UCZone docs 2026-11-06)
+    local center = _center_of_box(box)
+    if not center then return nil end
+    return { camp = c, center = center, type = Camp.GetType(c), box = box }
 end
 
----All neutral camps as descriptors { camp, center, type, box }.
+---All neutral camps that have a box, as descriptors { camp, center, type, box }; center and box
+---are never nil. ponytail: `out[#out + 1] = nil` is a no-op, so a box-less camp simply drops out.
 function Map.Camps()
     local out = {}
     for _, c in ipairs(Camps.GetAll() or {}) do out[#out + 1] = _camp_desc(c) end
     return out
 end
 
----Neutral camps near a position, same descriptor shape.
-function Map.CampsInRadius(pos, r)
-    local out = {}
-    for _, c in ipairs(Camps.InRadius(pos, r) or {}) do out[#out + 1] = _camp_desc(c) end
-    return out
-end
 
 ---Live neutral creeps currently inside the camp's box (R1 primitive). Alive,
 ---non-dormant, not waiting to spawn. The hero reads .hp / .gold off these.
@@ -112,19 +110,7 @@ function Map.CampCreeps(camp, neutrals)
     return _filter_in_box(neutrals or Map.AllNeutrals(), pb, function(n) return Entity.GetAbsOrigin(n) end)
 end
 
----R1: does the camp currently have live creeps?
-function Map.CampOccupied(camp)
-    return #Map.CampCreeps(camp) > 0
-end
 
----Nearest anchor entity to `target` from a caller-supplied list (friendly
----buildings/creeps the hero enumerates). origin_of defaults to Entity.GetAbsOrigin.
----Hero-agnostic: the math is pure (_nearest); only the default reader touches the engine.
----@return any|nil anchor
----@return number|nil distance
-function Map.NearestAnchor(target, anchors)
-    return _nearest(target, anchors, function(a) return Entity.GetAbsOrigin(a) end)
-end
 
 -- ---- towers / trees / pathing / ground -----------------------------------
 
@@ -139,34 +125,13 @@ function Map.TreesInRadius(pos, r)
     return Trees.InRadius(pos, r, true) or {}
 end
 
----Nearest standing tree to pos within radius r (default 1200). Returns (tree, pos).
-function Map.NearestTree(pos, r)
-    local best, bestpos, bestd = nil, nil, math.huge
-    for _, t in ipairs(Map.TreesInRadius(pos, r or 1200)) do
-        local tp = Entity.GetAbsOrigin(t)
-        if tp then
-            local dx, dy = tp.x - pos.x, tp.y - pos.y
-            local d = dx * dx + dy * dy
-            if d < bestd then best, bestpos, bestd = t, tp, d end
-        end
-    end
-    return best, bestpos
-end
 
 ---World ground position at (x, y) with the correct Z.
 function Map.GroundPos(x, y)
     return Vector(x, y, World.GetGroundZ(x, y))
 end
 
----Real pathfinding waypoints from start to dest (GridNav.BuildPath).
-function Map.Path(start, dest)
-    return GridNav.BuildPath(start, dest) or {}
-end
 
----Is there a walkable path from start to dest?
-function Map.PathExists(start, dest)
-    return GridNav.IsTraversableFromTo(start, dest) == true
-end
 
 ---Is a single position walkable?
 function Map.Walkable(pos)
@@ -271,7 +236,7 @@ end
 ---best tree-hide blink landing (the pure half of the lane tree-blink feature): the tree whose
 ---standing-tree CLUSTER is densest, within blink range of `from`, and at least opts.threat_min from
 ---`threat`. Score = cluster size; ties -> farther from the threat. nil when nothing qualifies.
----trees = { {x,y}, ... } (the caller reads the standing trees near the hero, e.g. Map.TreesNear).
+---trees = { {x,y}, ... } (the caller reads the standing trees near the hero via Map.TreesInRadius).
 ---@param opts table|nil { blink_max = 950, cluster_r = 250, min_trees = 4, threat_min = 800 }
 ---@return table|nil { x, y }
 function Nav.TreeHideSpot(trees, from, threat, opts)
@@ -305,10 +270,16 @@ end
 -- ============================================================================
 -- TOWERS section (v0.1.396 phase 2: lib/towers.lua absorbed VERBATIM). The
 -- tower alive/death-ETA registry (the Towers.Track state-in/state-out pattern).
--- NOTE the ENGINE also exposes a global `Towers` (Towers.GetAll, the v2.0
--- tower API); inside this file the local shadows it, and nothing here calls
--- the engine - the live reads happen in lib/lane.lua's _read_towers, where the
--- global is visible. Mounted as Map.Towers below.
+-- >>> NAME HAZARD, READ BEFORE REORDERING ANYTHING IN THIS FILE. <<< The ENGINE
+-- also exposes a global `Towers` (Towers.InRadius, Towers.GetAll, the v2.0 tower
+-- API). The `local Towers` declared just below shadows it ONLY FROM ITS OWN
+-- DECLARATION LINE ONWARD. Map.TowersInRadius is defined ABOVE that line, so it
+-- binds the ENGINE global, which is correct and is what it has always done
+-- (pre-v0.1.396 this file had no local of that name at all). THE TRAP: this local
+-- registry provides Track/Alive/DeathEta and NO InRadius, so hoisting the local
+-- above Map.TowersInRadius, or moving that function below it, silently turns every
+-- tower query into a nil-call at runtime. luac cannot catch it. lib/lane.lua's
+-- _read_towers sees the engine global too. Mounted as Map.Towers below.
 -- ============================================================================
 
 ---lib/towers.lua - per-tower registry: alive flag + measured hp-slope death prediction.

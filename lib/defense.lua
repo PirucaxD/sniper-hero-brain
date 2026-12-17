@@ -266,6 +266,23 @@ end
 ---        If the fired save never enters cooldown by this point (the issue did
 ---        not take, or a no-cooldown save), release anyway so the chain can
 ---        re-attempt rather than waiting out the full TTL.
+---  Bex v0.3.1 addition (optional, opt-in; ledger L-013):
+---    cfg.save_upgrades      table<string, string[]>|nil
+---        Map save -> saves to try right after it, e.g.
+---        { item_force_staff = { "item_caduceus" } }. ResolveSaveOrder applies
+---        it to the picked chain just before post_pick_filter: each listed
+---        save that the chain does not already hold is inserted right after
+---        its base save. The picked table is never changed in place; the
+---        upgraded copy is memoized per picked table (Dispatcher:UpgradeChain).
+---        Must stay static after Defense.New. nil = chains exactly as before.
+---  Bex v0.6.2 addition (optional, opt-in; ledger L-046):
+---    cfg.self_can_use_items fun():boolean|nil
+---        Asked once per chain walk, in pcall (an error counts as usable).
+---        When it answers false (the hero cannot use items: stunned, hexed or
+---        muted, as the hero's own test decides), the walk skips every save
+---        that is not in cfg.ability_saves, with the reason
+---        "items_unusable". An ally walk (DispatchAlly without a thunk) is a
+---        walk too; a thunk is not asked. nil = every save is tried as before.
 ---@return table dispatcher
 function Defense.New(cfg)
     local self = setmetatable({ cfg = cfg }, Dispatcher)
@@ -284,7 +301,50 @@ function Defense.New(cfg)
     -- Valid because cfg.ability_injections / cfg.exclusions are static
     -- after load (documented in the cfg docblock above).
     self._composed_cache      = {}
+    -- Bex v0.3.1 (L-013): upgraded copies of picked chains, by picked table.
+    -- Weak keys: a chain table that is gone takes its copy with it.
+    self._upgrade_cache       = setmetatable({}, { __mode = "k" })
     return self
+end
+
+---Bex v0.3.1 (ledger L-013): `picked` with cfg.save_upgrades applied: each
+---upgrade that the chain does not already hold goes right after its base
+---save, in the order listed. Returns `picked` itself when nothing applies
+---or the option is not set. Never changes `picked`; the copy is memoized
+---per picked table (the resolver runs per armed threat per tick).
+---@param picked table|nil
+---@return table|nil
+function Dispatcher:UpgradeChain(picked)
+    local up = self.cfg.save_upgrades
+    if not up or type(picked) ~= "table" then return picked end
+    local cache = self._upgrade_cache
+    if not cache then
+        cache = setmetatable({}, { __mode = "k" })
+        self._upgrade_cache = cache
+    end
+    local hit = cache[picked]
+    if hit then return hit end
+    local present = {}
+    for i = 1, #picked do present[picked[i]] = true end
+    local out, changed = {}, false
+    for i = 1, #picked do
+        local name = picked[i]
+        out[#out + 1] = name
+        local extra = up[name]
+        if extra then
+            for j = 1, #extra do
+                local u = extra[j]
+                if not present[u] then
+                    out[#out + 1] = u
+                    present[u] = true
+                    changed = true
+                end
+            end
+        end
+    end
+    local result = changed and out or picked
+    cache[picked] = result
+    return result
 end
 
 ---Resolve the effective save chain for a (threat_mod, category_hint,
@@ -432,6 +492,13 @@ function Dispatcher:ResolveSaveOrder(threat_mod, category_hint, ability_name, ct
     if not picked then
         pick_log("default_chain", c.default_chain[1] or "-")
         picked, authoritative = c.default_chain, false
+    end
+
+    -- Bex v0.3.1 (L-013): opt-in upgrades (cfg.save_upgrades), applied to
+    -- the picked chain before the hero's own post_pick_filter. Without the
+    -- option UpgradeChain returns `picked` itself.
+    if c.save_upgrades then
+        picked = self:UpgradeChain(picked)
     end
 
     -- v0.5.41 GAP-3-GENERIC: hero-supplied chain-rewrite hook. Replaces the
@@ -835,6 +902,14 @@ local function run_chain_walk(self, intent, threat_mod, threat_caster,
     local homing = threat_mod and c.threats_on_self
                    and c.threats_on_self[threat_mod]
                    and c.threats_on_self[threat_mod].homing or false
+    -- Bex v0.6.2 (ledger L-046): no item save while the hero cannot use
+    -- items. Asked once per walk; without cfg.self_can_use_items nothing
+    -- changes, and an error in it counts as "usable".
+    local items_unusable = false
+    if c.self_can_use_items then
+        local ok_u, usable = pcall(c.self_can_use_items)
+        items_unusable = (ok_u and usable == false) and true or false
+    end
 
     for _, save_name in ipairs(order) do
         local fire_entry = c.save_fire[save_name]
@@ -885,6 +960,8 @@ local function run_chain_walk(self, intent, threat_mod, threat_caster,
             c.tlog(3, "save_chain_skip", { save = save_name, reason = "no_entry" })
         elseif c.ability_saves[save_name] and not c.self_can_cast_abilities() then
             c.tlog(3, "save_chain_skip", { save = save_name, reason = "ability_muted" })
+        elseif items_unusable and not c.ability_saves[save_name] then
+            c.tlog(3, "save_chain_skip", { save = fire_entry.short, reason = "items_unusable" })
         elseif homing and c.self_displacement_saves[save_name] then
             c.tlog(3, "save_chain_skip", { save = fire_entry.short, reason = "homing_no_displacement" })
         elseif not is_authoritative and not save_counters_ok(c, save_name, threat_mod) then
@@ -1200,7 +1277,81 @@ end
 --   origin(npc)->pos, uname(npc)->str, is_enemy_hero(src,me)->bool,
 --   dedup_responded(src,mod)->bool, dedup_mark(src,mod), record_save,
 --   fs_shard_window()->bool,
+--   walk_gate(ctx)->bool, why  (optional, ledger L-037; Bex v0.4.2: a
+--       true answer leaves the line to the hero's feet, no save goes),
+--   -- ledger L-042 (Bex v0.6.1): four more, each optional and off when absent
+--   entry_log_level  the level of the olpc_entered line (default 1, Lina's)
+--   match(entry, data, speed)->bool  asked for each catalog entry of the
+--       source, speed = the length of data.velocity (nil without one);
+--       false skips the entry, and with none left the line is skipped
+--       (projectile_skip reason=entry_mismatch, level 2). An error counts as
+--       a match: the entry is used, as without the option.
+--   sourceless(data)->entry|nil  asked when data.source is no NPC (a line
+--       from the fog). With an entry the method goes on with no source:
+--       geometry from data.origin (required), the dedup calls get the key
+--       "h:" .. tostring(data.handle) in place of the source, the walk
+--       gate's ctx.src is nil, the dispatch names no caster, and every log
+--       line prints "?" for the source. nil (or an error): skipped as before.
+--   catalog_by_name = { { match = "<part of the name>", entry = {...} }, ... }
+--       tried in order against data.name and data.fullName in lower case
+--       (a plain find) when the source gives no entry, and before
+--       sourceless() for a line with no source.
 -- }
+-- A catalog value is an entry or (L-042) a list of entries: the first that
+-- matches wins (without opts.match, the first of the list).
+-- walk_gate ctx = { src, entry, perp, along, speed, floor, t_hit, me, dir,
+-- origin, name, handle }: dir = the unit travel direction, origin =
+-- data.origin, handle = data.handle (L-042).
+-- t_hit = (along - entry.hit_radius) / speed, the seconds until the
+-- projectile's front edge reaches her. The gate runs after the geometry and
+-- dedup gates and BEFORE the dedup mark, so a later event of the same
+-- projectile (or the modifier) can still be answered when time runs short.
+
+-- L-042: the options of HandleLineProjectile beyond L-037's, so a brain can
+-- tell this file from an older one (an older file ignores them; Bex v0.6.1
+-- passes its larger catalog only when this table is here).
+Defense.LINE_OPTIONS = { entry_log_level = true, match = true, sourceless = true, catalog_by_name = true }
+
+-- L-042: a catalog value is an entry or a list of entries; the first entry
+-- `match` accepts (an error counts as yes), or the first without `match`.
+local function line_entry_pick(cand, match, data, speed, c)
+    if type(cand) ~= "table" then return nil end
+    local list = cand
+    if cand.ability ~= nil or cand[1] == nil then list = { cand } end
+    for i = 1, #list do
+        local e = list[i]
+        if type(e) == "table" then
+            if not match then return e end
+            local okm, good = pcall(match, e, data, speed)
+            if not okm then
+                c.tlog(1, "error", { where = "line_match", err = tostring(good) })
+                return e
+            end
+            if good then return e end
+        end
+    end
+    return nil
+end
+
+-- L-042: opts.catalog_by_name against the projectile's two names.
+local function line_entry_by_name(list, data)
+    if type(list) ~= "table" or list[1] == nil or type(data) ~= "table" then return nil end
+    local names = {}
+    if type(data.name) == "string" and data.name ~= "" then names[#names + 1] = string.lower(data.name) end
+    if type(data.fullName) == "string" and data.fullName ~= "" then names[#names + 1] = string.lower(data.fullName) end
+    if #names == 0 then return nil end
+    for i = 1, #list do
+        local row = list[i]
+        if type(row) == "table" and type(row.match) == "string" and row.match ~= "" and type(row.entry) == "table" then
+            local m = string.lower(row.match)
+            for j = 1, #names do
+                if string.find(names[j], m, 1, true) then return row.entry end
+            end
+        end
+    end
+    return nil
+end
+
 function Dispatcher:HandleLineProjectile(data, opts)
     local c   = self.cfg
     local tl3 = opts and opts.tlog3
@@ -1210,7 +1361,7 @@ function Dispatcher:HandleLineProjectile(data, opts)
     -- The v0.5.147 demo showed only mirana/magnus reached line_projectile_seen,
     -- but the skip reasons are level-3 (hidden if verbosity dropped < 3), so
     -- absence of a log was NOT proof the callback never fired. This logs EVERY
-    -- invocation + raw src at level 1 (rare event -- the demo had ~4 total).
+    -- invocation + raw src + pn (data.name: names a fogged cast, source is optional) at level 1.
     -- Remove once the hook-detection question is settled.
     do
         local s = data and data.source
@@ -1218,7 +1369,9 @@ function Dispatcher:HandleLineProjectile(data, opts)
         if s and Entity.IsEntity(s) and Entity.IsNPC and Entity.IsNPC(s) then
             sn = (opts and opts.uname and opts.uname(s)) or "?"
         end
-        c.tlog(1, "olpc_entered", { src = sn })
+        -- L-042: opts.entry_log_level (default 1, as before)
+        local lvl = (opts and type(opts.entry_log_level) == "number") and opts.entry_log_level or 1
+        c.tlog(lvl, "olpc_entered", { src = sn, pn = data and data.name or "?" })
     end
     if not me or not data then
         if tl3 then c.tlog(3, "projectile_skip", { reason = "no_self_or_data" }) end
@@ -1232,31 +1385,59 @@ function Dispatcher:HandleLineProjectile(data, opts)
         if tl3 then c.tlog(3, "projectile_skip", { reason = "subsystem_off" }) end
         return
     end
+    -- L-042: "?" for a line with no source; the speed for opts.match
+    local function un(s)
+        if s == nil then return "?" end
+        return opts.uname(s)
+    end
+    local speed
+    if data.velocity ~= nil then
+        local okl, l = pcall(function() return data.velocity:Length2D() end)
+        if okl and type(l) == "number" then speed = l end
+    end
     local src = data.source
+    local entry
     if not src or not Entity.IsEntity(src) or not Entity.IsNPC(src) then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "src_not_npc" }) end
-        return
-    end
-    if not (opts.is_enemy_hero and opts.is_enemy_hero(src, me)) then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "src_not_enemy" }) end
-        return
-    end
-    local src_name = NPC.GetUnitName(src)
-    local entry = opts.catalog and opts.catalog[src_name]
-    if not entry then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "src_not_hook_caster" }) end
-        return
+        -- L-042: a line with no source: by its name, then opts.sourceless
+        entry = line_entry_by_name(opts.catalog_by_name, data)
+        if not entry and opts.sourceless then
+            local oks, e = pcall(opts.sourceless, data)
+            if oks and type(e) == "table" then entry = e end
+        end
+        if not entry then
+            if tl3 then c.tlog(3, "projectile_skip", { reason = "src_not_npc" }) end
+            return
+        end
+        src = nil
+    else
+        if not (opts.is_enemy_hero and opts.is_enemy_hero(src, me)) then
+            if tl3 then c.tlog(3, "projectile_skip", { reason = "src_not_enemy" }) end
+            return
+        end
+        local src_name = NPC.GetUnitName(src)
+        local cand = opts.catalog and opts.catalog[src_name]
+        if cand ~= nil then entry = line_entry_pick(cand, opts.match, data, speed, c) end
+        if not entry then entry = line_entry_by_name(opts.catalog_by_name, data) end   -- L-042
+        if not entry then
+            if cand ~= nil then
+                c.tlog(2, "projectile_skip", { reason = "entry_mismatch", src = un(src),
+                    speed = speed and string.format("%.0f", speed) or "?" })
+            elseif tl3 then
+                c.tlog(3, "projectile_skip", { reason = "src_not_hook_caster" })
+            end
+            return
+        end
     end
     local me_pos   = opts.origin and opts.origin(me)
-    local origin   = data.origin or (opts.origin and opts.origin(src))
+    local origin   = data.origin or (src and opts.origin and opts.origin(src))
     local velocity = data.velocity
     if not me_pos or not origin or not velocity then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "missing_geometry", src = opts.uname(src) }) end
+        if tl3 then c.tlog(3, "projectile_skip", { reason = "missing_geometry", src = un(src) }) end
         return
     end
     local vel_len = velocity:Length2D()
     if vel_len < 1 then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "zero_velocity", src = opts.uname(src) }) end
+        if tl3 then c.tlog(3, "projectile_skip", { reason = "zero_velocity", src = un(src) }) end
         return
     end
     local dir   = velocity:Normalized()
@@ -1265,13 +1446,13 @@ function Dispatcher:HandleLineProjectile(data, opts)
     -- Heading-toward gate: origin behind us along travel axis -> reject; also
     -- prevents firing on a projectile already past us (Sniper's along<0 gate).
     if along < 0 then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "heading_away", src = opts.uname(src) }) end
+        if tl3 then c.tlog(3, "projectile_skip", { reason = "heading_away", src = un(src) }) end
         return
     end
     local perp = (to_me - dir * along):Length2D()
     if tl3 then
         c.tlog(3, "line_projectile_seen", {
-            src   = opts.uname(src),
+            src   = un(src),
             vel   = string.format("%.0f", vel_len),
             perp  = string.format("%.0f", perp),
             along = string.format("%.0f", along),
@@ -1281,7 +1462,7 @@ function Dispatcher:HandleLineProjectile(data, opts)
     if perp >= fire_floor then
         if tl3 then
             c.tlog(3, "line_projectile_skip", {
-                src    = opts.uname(src),
+                src    = un(src),
                 reason = "perp_over_floor",
                 perp   = string.format("%.0f", perp),
                 floor  = tostring(fire_floor),
@@ -1293,12 +1474,30 @@ function Dispatcher:HandleLineProjectile(data, opts)
     -- mark so the modifier-lands path no-ops); fissure (no mod) falls back to
     -- "<ability>_incoming" -- unique per cast, no catalog-mod collision.
     local dedup_mod = entry.threat_mod or (entry.ability .. "_incoming")
-    if opts.dedup_responded and opts.dedup_responded(src, dedup_mod) then
-        if tl3 then c.tlog(3, "projectile_skip", { reason = "dedup_hit", src = opts.uname(src), mod = dedup_mod }) end
+    local dkey = src or ("h:" .. tostring(data.handle))   -- L-042: a line with no source, by its handle
+    if opts.dedup_responded and opts.dedup_responded(dkey, dedup_mod) then
+        if tl3 then c.tlog(3, "projectile_skip", { reason = "dedup_hit", src = un(src), mod = dedup_mod }) end
         return
     end
+    if opts.walk_gate then
+        local t_hit = math.max(0, along - (entry.hit_radius or 0)) / vel_len
+        local okw, walk, why = pcall(opts.walk_gate, {
+            src = src, entry = entry, perp = perp, along = along, speed = vel_len,
+            floor = fire_floor, t_hit = t_hit, me = me, dir = dir, origin = origin, name = data.name,
+            handle = data.handle,                                 -- L-042
+        })
+        if okw and walk then
+            c.tlog(1, "line_projectile_walk", {
+                src   = un(src),
+                ability = entry.ability,
+                t_hit = string.format("%.2f", t_hit),
+                why   = tostring(why or "walk"),
+            })
+            return
+        end
+    end
     c.tlog(1, "line_projectile_intercepted", {
-        src     = opts.uname(src),
+        src     = un(src),
         ability = entry.ability,
         perp    = string.format("%.0f", perp),
         along   = string.format("%.0f", along),
@@ -1310,7 +1509,7 @@ function Dispatcher:HandleLineProjectile(data, opts)
     -- the displacement chain via category_hint="line_projectile" (the lock tuple
     -- is (me, canonical(threat_mod), src); nil src/threat_mod collapse the lock
     -- leg and fall through to the unlocked path, safe for fog projectiles).
-    if opts.dedup_mark then opts.dedup_mark(src, dedup_mod) end
+    if opts.dedup_mark then opts.dedup_mark(dkey, dedup_mod) end
     self:Dispatch("line_intercept_" .. entry.ability,
                   entry.threat_mod, src,
                   me, nil,

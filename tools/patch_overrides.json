@@ -1,0 +1,15 @@
+{
+  "about": "Corrections tools/patch_refresh.py applies to a scratch copy of the game's KV JSON before it runs the generators. The input folder is never written. Each row: file, top (the JSON's top key), entry, field (dotted path inside the entry), value (as the KV writes it), why, since. patch_refresh.py says when the input already has the value: then the row can go. data_patch: the patch of the KV snapshot in --data (tools/kv_watch.py compares it with Valve's newest patch notes).",
+  "data_patch": "7.42a",
+  "overrides": [
+    {
+      "file": "npc_abilities.json",
+      "top": "DOTAAbilities",
+      "entry": "bex_engorge",
+      "field": "AbilityCooldown",
+      "value": "30",
+      "why": "the snapshot of 9 Dec 2026 still has the launch value 13 9 5; Valve changed it to a flat 30 the same day (client build 7021), and the live hero file read on 12 Dec says 30",
+      "since": "2026-12-09"
+    }
+  ]
+}

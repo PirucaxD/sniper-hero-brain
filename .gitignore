@@ -1,0 +1,5 @@
+game_data/
+*.log
+__pycache__/
+*.pyc
+luac.out
