@@ -865,16 +865,18 @@ zone is gone: read the ages, not that line.
 
     zone_keep = {
         setup = [[
-One Shrapnel and one enemy hero you move, with no other zone live. Start
-him outside the circle and walk him in once the zone is up (1.2 s after the
+One Shrapnel and one enemy hero you move, with no other zone live. Start him
+outside the circle and walk him in once the zone is up (1.2 s after the
 cast): the 298 test run never saw a walk-in, since its late ticks were all
-heroes who died in a zone and came back on the spot. After a few ticks,
-walk him well out and back in after about 0.5 s, then after about 1.5 s,
-each gap twice. For each entry, probe_zone_mod ev=create gives the frame
-the slow lands and how deep he is then (d_spot, against radius= on the
-cast line). A probe_zone_hit or probe_zone_hp in that frame is a tick on
-entry; ticks 1 s apart from it are his own clock. For each exit, ev=destroy
-gives when the slow comes off and how far out he is. A return with no
+heroes who died in a zone and came back on the spot. After a few ticks, walk
+him well out and back in after about 0.5 s, then after about 1.5 s, each gap
+twice. For each entry, probe_zone_mod ev=create gives the frame the slow
+lands and how deep he is then (d_spot, against radius= on the cast line). A
+probe_zone_hit or probe_zone_hp in that frame is a tick on entry; ticks 1 s
+apart from it are his own clock. For each exit, ev=destroy gives when the
+slow comes off and how far out he is. A hit after he left the circle and
+before that destroy is a tick outside while the slow lingers:
+probe_zone_hp's zones=n@d puts him past the radius then. A return with no
 destroy before it, and his next tick on the old beat, means the clock was
 kept while he was out; a return that happens to land on the old beat reads
 as kept, hence two of each gap. Keep Sniper's attacks off him, since
