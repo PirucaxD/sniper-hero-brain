@@ -810,13 +810,14 @@ describe("Sniper/zone - the decision doc's check, with the measured ticks", func
     --
     -- Two cells moved when the lobby measured how a zone ticks. The check
     -- ticked on the zone's clock, at 1.5, 2.5, 3.5 ...; the game ticks each
-    -- hero on his own, from the moment he steps in. The hero who stands and
-    -- walks off at arming steps into the zone at 525 at 1.71 s and out at
-    -- 4.93 s: the zone's clock gave him 3 ticks, his own gives 4 (1.71,
-    -- 2.71, 3.71, 4.71). Into the zone at 915 he steps at 2.83 s and out at
-    -- 6.04 s: 3 became 4 there too. Every other cell is a hero inside when
-    -- the zone arms, where the two clocks agree. The table's point stands:
-    -- every placement still wins one column and loses another.
+    -- hero on his own, from the moment his slow lands, which the walk takes
+    -- to be the moment he steps in (not yet seen in game). The hero who
+    -- stands and walks off at arming steps into the zone at 525 at 1.71 s
+    -- and out at 4.93 s: the zone's clock gave him 3 ticks, his own gives 4
+    -- (1.71, 2.71, 3.71, 4.71). Into the zone at 915 he steps at 2.83 s and
+    -- out at 6.04 s: 3 became 4 there too. Every other cell is a hero inside
+    -- when the zone arms, where the two clocks agree. The table's point
+    -- stands: every placement still wins one column and loses another.
     local R = rules()
     local runner = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
     local stander = { x = 0, y = 0, speed = 350, state = "standing", away = { x = 1, y = 0 } }
@@ -971,18 +972,23 @@ describe("Sniper/zone - the lobby's ticks, reproduced", function()
         assert_eq(Zone.Deliver(0, 0, h, rules(), arm, { move = "still" }), 11)
     end)
 
-    it("a hero who walks into a live zone is hit as he steps in, and the zone ticks past its 10 s", function()
-        -- Slark came back into a zone 8.17 s after it armed and took ticks at
-        -- 8.17, 9.17 and 10.17 s: the last one 0.17 s past arming + 10.
+    it("a hero who comes into a live zone late is hit at once, and the zone ticks past its 10 s", function()
+        -- Slark died in a zone and was back on the same spot 8.17 s after it
+        -- armed. His slow landed again and he took ticks at 8.17, 9.17 and
+        -- 10.17 s: the last one 0.17 s past arming + 10. The walk has no
+        -- deaths, so a runner who steps in at that moment stands in for him;
+        -- that a walk-in is hit as he crosses the rim is the walk's reading.
         local h = { x = -(450 + 350 * (arm + 8.167)), y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
         assert_eq(Zone.Deliver(0, 0, h, rules(), arm, { move = "on" }), 3, "with the measured tail")
         assert_eq(Zone.Deliver(0, 0, h, rules({ tail = 0 }), arm, { move = "on" }), 2, "the zone ending at 10 s would lose one")
     end)
 
-    it("a hero who leaves and comes back seconds later is hit as he steps back in", function()
-        -- Lion took ticks at arming and 1 s later, left, and came back 3.5
-        -- to 4.5 s later: his next tick came the moment he stepped in, off
-        -- the zone's beat. Here: a runner inside at arming steps out at 1.31 s,
+    it("a hero back in the zone long after he left starts a new beat with a tick", function()
+        -- Lion took ticks at arming and 1 s later, died in the zone, and was
+        -- back on the spot 4.03 s later: a tick in the frame his slow landed
+        -- again, off the zone's beat. The walk has no deaths; the nearest it
+        -- has is a runner who steps out and comes back long after, past any
+        -- `keep`. Here: a runner inside at arming steps out at 1.31 s,
         -- turns back at 4 s and steps in again at 6.29 s, then out at
         -- 9.51 s. His own clock: 1.2, then 6.29, 7.29, 8.29, 9.29: 5 ticks.
         -- A clock kept by the zone gives 1.2, 7.2, 8.2, 9.2: 4.

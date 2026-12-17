@@ -49,21 +49,35 @@
 ---            passes the total as q.arm)
 ---  The rest are how the game ticks a zone, not ability values. Zone.RULES
 ---  holds the measured ones; a rules table passed in overrides them.
----  Measured in the 16 Dec 2026 Hero Demo run (49 ticks, two heroes):
+---  Measured in the 16 Dec 2026 Hero Demo run (49 ticks on two heroes, who
+---  stood in the zones, or died in one and came back on the same spot; no
+---  hero crossed a rim):
 ---  tick      1 s between one hero's ticks. The zone keeps no clock of its
----            own: each hero's starts when he is in the armed zone, at
----            arming or the moment he steps in (see deliver below).
----  first_tick  0: his first tick comes as he is in the armed zone (in the
----            game a frame or two later, 0.03 to 0.07 s).
----  tail      0.2 s: the zone still ticks this long past arming + duration.
----            One run put it between 0.17 and 0.27 s.
----  Not measured yet:
+---            own: his beat starts when his slow lands, with a tick in
+---            that frame. That was at arming for a hero on the spot, and
+---            the frame his slow landed again for a hero back in a live
+---            zone after dying in it, on a new beat (see deliver below).
+---  first_tick  0: from his being in the armed zone to his slow landing
+---            (in the game a frame or two, 0.03 to 0.07 s after arming).
+---  tail      0.2 s: the zone still ticks this long past arming + duration,
+---            then the slow comes off at once, with no linger. One run put
+---            the end between 0.17 and 0.27 s.
+---  Not measured yet (the lobby sheet's "Walk in, step out and back" run):
+---  A hero who walks in. The walk ticks him as he crosses the rim, the way
+---            a hero is ticked when his slow lands at arming or on his
+---            return. The slow reads as due to expire 0.05 s after it
+---            lands, which suggests the zone renews it every frame or two
+---            and would catch a walk-in as fast; but no walk-in was seen.
+---            If his slow lands late, the walk counts at most one tick too
+---            many per entry. [VERIFY]
+---  Ticks outside. The walk counts none while he is out of the zone, even
+---            with the slow still on him: the cautious reading. [VERIFY]
 ---  keep      seconds a hero's clock outlives his stepping out. Back sooner
----            and his ticks keep their old beat; later and he ticks on
----            entry, as heroes did after 3.4 s and more away. nil means
----            `linger`, as if one modifier carried the slow and the clock,
----            which is also the cautious reading. 0: every entry ticks at
----            once. [VERIFY]
+---            and his ticks keep their old beat; later and he ticks as he
+---            steps in. A death takes the slow off, so the run's returns
+---            do not bear on this. nil means `linger`, as if the slow
+---            carried the clock, which is also the cautious reading. 0:
+---            every entry ticks at once. [VERIFY]
 ---  stack     true: a second zone over the same spot adds its own ticks.
 ---            Leave it nil until measured: the planner then counts no tick
 ---            from the new zone while he stands in a live one. That much
@@ -72,8 +86,10 @@
 ---            he is on once the old zone ends: the walk keeps the one the
 ---            new zone started on him. [VERIFY]
 ---  A tick deals dps * tick before his magic resistance (measured: 60 at
----  0.659 took 40). A live zone seemed to tick at the current level's
----  damage after a level-up (seen once, not checked).
+---  0.659 took 40). The zone reads its damage after the cast: one cast at
+---  level 3, with Shrapnel leveled 0.28 s later, before it armed, ticked
+---  at level 4's. Whether it reads at each tick or when the slow lands,
+---  that run cannot tell.
 ---
 ---  Zone.Plan(q) -> plan or nil
 ---    q.purpose  "chase"   he is running: ahead on his way out, so he crosses
@@ -136,7 +152,7 @@ do
     -- the header.
     Zone.RULES = {
         tick = 1,          -- 1.000 s between one hero's ticks
-        first_tick = 0,    -- he is hit a frame or two after he is in the armed zone
+        first_tick = 0,    -- his slow, and its tick, a frame or two after arming
         tail = 0.2,        -- a tick 0.17 s past arming + duration, none 0.27 s past
     }
 
@@ -283,14 +299,16 @@ do
     -- feedback is why this walks his path instead of intersecting one line
     -- with one circle.
     --
-    -- The ticks follow the game's rule as the 16 Dec 2026 Hero Demo run
-    -- measured it (49 ticks on two heroes): the zone keeps no clock of its
-    -- own. Each hero has one. It starts when he is in the armed zone, at
-    -- arming or the moment he steps in, and he takes a tick then and one
-    -- every `tick` seconds while he stays. Stepping out stops it. So a hero
-    -- who walks into a live zone is hit at once, where a clock kept by the
-    -- zone would make him wait up to a second. Whether a hero who steps back
-    -- in soon keeps his old beat is the one part not yet seen (`keep`).
+    -- The ticks follow what the 16 Dec 2026 Hero Demo run measured (49
+    -- ticks on two heroes): the zone keeps no clock of its own. Each hero
+    -- has one, and it starts when his slow lands: he takes a tick then and
+    -- one every `tick` seconds while he stays. The run saw that at arming
+    -- and on heroes who came back into a live zone after dying in it;
+    -- nobody walked in. The walk takes a walk-in the same way: his clock
+    -- starts as he steps in, so he is hit at once, where a clock kept by
+    -- the zone would make him wait up to a second [VERIFY]. Stepping out
+    -- stops his ticks, and whether a hero who steps back in soon keeps his
+    -- old beat (`keep`) is not seen yet either.
     --
     -- The walk goes from event to event, not in fixed steps. Between two
     -- events nothing changes: he walks one straight line at one speed, he is
