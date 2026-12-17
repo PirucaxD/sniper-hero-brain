@@ -11685,8 +11685,15 @@ local function register_anim_maps()
         [AB3] = { ability = "slardar_amplify_damage", role = "hard_disable", instant_target = true },
     })
     -- slark
+    -- v6.15.305: in 7.42a Pounce reaches the client only as a gesture
+    -- (OnUnitAddGesture: sequence pounce_anim, activity 1604 in the owner's
+    -- run of 298), never as the slot-2 animation this map keyed, so no
+    -- Pounce drew a save. The gesture is looked up by its sequence name.
+    -- Both rows reach as far as the leap does (pounce_distance 700 plus
+    -- pounce_radius 120), and Slark must face Sniper, as for any aimed cast.
     Anim.RegisterMap("npc_dota_hero_slark", {
-        [AB2] = { ability = "slark_pounce", role = "gap_close" },
+        [AB2]       = { ability = "slark_pounce", role = "gap_close", range = 820 },
+        pounce_anim = { ability = "slark_pounce", role = "gap_close", range = 820 },
     })
     -- snapfire
     -- spectre (v6.15.265 zero-coverage fill)
@@ -12270,7 +12277,11 @@ Signal.Register("Sniper", {
 
 Order.Wire(callbacks)
 Damage.Wire(callbacks)
-Anim.Wire(callbacks)
+-- v6.15.305: gestures too (ledger L-044). Some casts reach the client only
+-- as a gesture, Slark's Pounce among them in 7.42a. The lib drops a gesture
+-- whose caster and ability went out in the last 0.3 s, so a cast that comes
+-- both ways still fires once.
+Anim.Wire(callbacks, { gestures = true })
 
 -- v6.15.274: hero-gate the entire callbacks table after the lib .Wire calls
 -- have built the chain. UCZone loads every script in scripts/ for every
@@ -12293,6 +12304,6 @@ for cb_name, cb_fn in pairs(callbacks) do
     end
 end
 
-LOG:info("Sniper brain v6.15.304 loaded — R WAITS FOR TAKE AIM'S AUTOS WHEN THEY KILL BEFORE IT ENDS. v6.15.304: A hero beyond Sniper's own range but inside Take Aim's buffed range takes his autos only while the buff lasts. With 303 the R finisher stopped counting them, so R went on such a hero as soon as it alone could kill him. Now R waits for those autos when they will kill him before the buff ends, and goes at once when the buff would end first, not after it with its 2 s cast still to come. Log: both starter lines carry ta_left, the seconds left on the buff (- when down), beside ttk.")
+LOG:info("Sniper brain v6.15.305 loaded — SLARK'S POUNCE IS READ FROM ITS GESTURE. v6.15.305: In 7.42a Slark's Pounce reaches the client only as a gesture, never as the cast animation the brain mapped, so in the owner's test run no Pounce drew a save. The brain now listens for gestures, as Bex does, and reads the Pounce by its sequence name, pounce_anim, when Slark faces Sniper within 820, the leap's reach. The save is the gap-close chain's, with no Take Aim. The leash that lands on Sniper still has no row. Log: anim_gap_close_on_me for slark_pounce, then the save.")
 
 return callbacks
