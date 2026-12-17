@@ -47,16 +47,29 @@
 ---  delay     1.2 s from the end of the cast to arming         7.42a data
 ---            (the caller adds it to the cast point and Sniper's turn and
 ---            passes the total as q.arm)
----  tick      seconds between damage ticks. 1 by default: the repo's
----            Sniper/LIQUIPEDIA_REF.md gives 330 damage over 10 s at level 1,
----            a tick of 30 every second with the first one at arming. v6's
----            damage model counted one every 0.5 s. [VERIFY]
----  first_tick  seconds from arming to the first tick, 0 by default. [VERIFY]
+---  The rest are how the game ticks a zone, not ability values. Zone.RULES
+---  holds the measured ones; a rules table passed in overrides them.
+---  Measured in the 16 Dec 2026 Hero Demo run (49 ticks, two heroes):
+---  tick      1 s between one hero's ticks. The zone keeps no clock of its
+---            own: each hero's starts when he is in the armed zone, at
+---            arming or the moment he steps in (see deliver below).
+---  first_tick  0: his first tick comes as he is in the armed zone (in the
+---            game a frame or two later, 0.03 to 0.07 s).
+---  tail      0.2 s: the zone still ticks this long past arming + duration.
+---            One run put it between 0.17 and 0.27 s.
+---  Not measured yet:
+---  keep      seconds a hero's clock outlives his stepping out. Back sooner
+---            and his ticks keep their old beat; later and he ticks on
+---            entry, as heroes did after 3.4 s and more away. nil means
+---            `linger`, as if one modifier carried the slow and the clock,
+---            which is also the cautious reading. 0: every entry ticks at
+---            once. [VERIFY]
 ---  stack     true: a second zone over the same spot adds its own ticks.
 ---            Leave it nil until measured: the planner then counts no tick
 ---            from the new zone while he stands in a live one. [VERIFY]
----  A tick deals dps * tick before his magic resistance, so the damage per
----  second stays right whichever interval the lobby measures.
+---  A tick deals dps * tick before his magic resistance (measured: 60 at
+---  0.659 took 40). A live zone seemed to tick at the current level's
+---  damage after a level-up (seen once, not checked).
 ---
 ---  Zone.Plan(q) -> plan or nil
 ---    q.purpose  "chase"   he is running: ahead on his way out, so he crosses
@@ -111,6 +124,16 @@ do
     Zone.RULE_KEYS = {
         radius = "radius", slow = "slow_movement_speed", dps = "shrapnel_damage",
         duration = "duration", linger = "slow_duration", delay = "damage_delay",
+    }
+
+    -- The rules that are no ability value, how the game ticks a zone, as the
+    -- 16 Dec 2026 Hero Demo run measured them. A rules table passed in
+    -- overrides any of them. `keep` and `stack` are left out on purpose: see
+    -- the header.
+    Zone.RULES = {
+        tick = 1,          -- 1.000 s between one hero's ticks
+        first_tick = 0,    -- he is hit a frame or two after he is in the armed zone
+        tail = 0.2,        -- a tick 0.17 s past arming + duration, none 0.27 s past
     }
 
     ------------------------------------------------- velocity over a window ---
@@ -256,24 +279,37 @@ do
     -- feedback is why this walks his path instead of intersecting one line
     -- with one circle.
     --
+    -- The ticks follow the game's rule as the 16 Dec 2026 Hero Demo run
+    -- measured it (49 ticks on two heroes): the zone keeps no clock of its
+    -- own. Each hero has one. It starts when he is in the armed zone, at
+    -- arming or the moment he steps in, and he takes a tick then and one
+    -- every `tick` seconds while he stays. Stepping out stops it. So a hero
+    -- who walks into a live zone is hit at once, where a clock kept by the
+    -- zone would make him wait up to a second. Whether a hero who steps back
+    -- in soon keeps his old beat is the one part not yet seen (`keep`).
+    --
     -- The walk goes from event to event, not in fixed steps. Between two
     -- events nothing changes: he walks one straight line at one speed, he is
-    -- inside or outside every zone the whole time, and a tick that falls in
-    -- between sees exactly that. The events are the zone arming, his change
-    -- of mind, a rim crossed, a slow wearing off, a live zone starting or
-    -- ending, and the end of the zone's life. There are a dozen or two, so
-    -- the answer is exact and a spot costs microseconds, which is what lets
-    -- Zone.Plan search instead of guessing.
+    -- inside or outside every zone the whole time, and his ticks in between
+    -- see exactly that. The events are the zone arming, his change of mind,
+    -- a rim crossed, a slow wearing off, a live zone starting or ending, and
+    -- the end of the zone's life. There are a dozen or two, so the answer is
+    -- exact and a spot costs microseconds, which is what lets Zone.Plan
+    -- search instead of guessing.
     --
     -- Exact is not what a plan wants, though. With exact ticks a spot can
-    -- win by a hair: shift the zone 30 units and the last tick catches him
-    -- a few hundredths of a second before he steps out. No cast hits that on
-    -- purpose; our arming time and his reactions are both off by more. So
-    -- the walk can blur the ticks: a tick counts by the share of the moments
-    -- around it, `blur` seconds either side, that he spends inside. A spot
-    -- that holds him through the whole moment then beats one that grazes
-    -- it, and the value changes smoothly as the spot moves, which also helps
-    -- the search climb. With no blur the count is exact.
+    -- win by a hair: shift the zone 30 units and his stay is a few
+    -- hundredths of a second longer, enough for one more tick before he
+    -- steps out. No cast hits that on purpose; our arming time and his
+    -- reactions are both off by more. So the walk can blur the ticks: a
+    -- tick counts by the share of the moments around it, `blur` seconds
+    -- either side, that would still find him inside. A spot that holds him
+    -- well past a tick then beats one that lets him out just after it, and
+    -- the value changes smoothly as the spot moves, which also helps the
+    -- search climb. The zone's end is a moment of doubt too, but only for a
+    -- hero who came in after it armed: one whose clock started at arming is
+    -- on the zone's own beat, and the two move together. With no blur the
+    -- count is exact.
 
     local EPS = 1e-6     -- units: a rim this close counts as reached
     local MAX_EVENTS = 256   -- a walk needs a few dozen; a game script must never spin
@@ -296,6 +332,12 @@ do
         return false, l1                              -- ahead: he enters at l1
     end
 
+    -- How much of a tick at tk, give or take `blur`, falls before the moment
+    -- e he leaves: 1 well before it, a half on it, 0 well after.
+    local function share(tk, e, blur)
+        return min(1, max(0, (e - tk + blur) / (2 * blur)))
+    end
+
     local function deliver(cx, cy, tg, mv, R, arm, live, blur)
         local x, y = tg.x, tg.y
         local hx, hy = tg.hx, tg.hy
@@ -303,21 +345,55 @@ do
         local ax, ay = hx * c - hy * s, hx * s + hy * c        -- heading after the change
         local v = tg.speed or 0
         local r = R.radius
-        local t_end = arm + R.duration
-        local tick = R.tick or 1
-        local t0 = arm + (R.first_tick or 0)                  -- the first tick
-        local last = math.floor((t_end - t0) / tick + 1e-9)   -- ticks are 0 .. last
-        blur = blur or 0                                      -- a tick is the moment t +- blur
-        local k_next = 0                                      -- exact count: the next tick to settle
+        local t_end = arm + R.duration                         -- its life, for the slow
+        local tick = R.tick or Zone.RULES.tick
+        if not (tick > 0) then tick = Zone.RULES.tick end      -- a zero tick would never end the loops below
+        local first = R.first_tick or Zone.RULES.first_tick
+        local t_out = t_end + (R.tail or Zone.RULES.tail)      -- its last tick
+        local keep = R.keep
+        if keep == nil then keep = R.linger or 0 end
+        blur = blur or 0
         local slow_f = 1 - (R.slow or 0) / 100
         local linger = R.linger or 0
         local stack = R.stack
         local nlive = live and #live or 0
         local ticks, slowed = 0, 0
         local new_until, old_until = -huge, -huge             -- when each slow wears off
+
+        -- his tick clock
+        local stay = false            -- he is in the armed zone and his clock runs
+        local locked = false          -- his beat is the zone's own: his clock started at arming
+        local due                     -- his next tick
+        local last, left              -- his last tick, and when he last stepped out
+        local marks, nmarks = {}, 0   -- blurred: this stay's ticks that count, settled at its end
+        local counted = false         -- whether his ticks counted in the last stretch
+
+        -- His stay ends at e. Blurred, each of its ticks counts by its share,
+        -- and the beats just after e count by theirs: a hair of doubt would
+        -- have kept him in for them. When the zone's end closes a stay on
+        -- the zone's own beat, there is no doubt and every tick counts.
+        local function close(e, by_rim)
+            if blur > 0 then
+                if by_rim or not locked then
+                    for i = 1, nmarks do ticks = ticks + share(marks[i], e, blur) end
+                    if counted then
+                        local tk = due
+                        while tk < e + blur do
+                            ticks = ticks + share(tk, e, blur)
+                            tk = tk + tick
+                        end
+                    end
+                else
+                    ticks = ticks + nmarks
+                end
+                nmarks = 0
+            end
+            stay, left = false, e
+        end
+
         local t = 0
         for _ = 1, MAX_EVENTS do
-            if t >= t_end then break end
+            if t >= t_out then break end
             local after = t >= mv.at
             local walks
             if after then walks = mv.post else walks = mv.pre end
@@ -327,8 +403,9 @@ do
             end
 
             -- what is true until the next event, and when that comes
-            local t_next = t_end
+            local t_next = t_out
             if t < arm and arm < t_next then t_next = arm end
+            if t < t_end and t_end < t_next then t_next = t_end end
             if not after and mv.at < t_next then t_next = mv.at end
             local rim = huge                                   -- units to the nearest rim ahead
             local inside = false
@@ -354,6 +431,20 @@ do
             if not inside and by_new and new_until < t_next then t_next = new_until end
             if not in_old and by_old and old_until < t_next then t_next = old_until end
 
+            -- his clock: a stay ends when he steps out and starts when he
+            -- is in the armed zone. Back within `keep` of stepping out, his
+            -- old beat goes on; otherwise he ticks on entry, on a beat of
+            -- his own unless this is the moment the zone arms.
+            if stay and not inside then close(t, true) end
+            if inside and not stay then
+                if last and t - left <= keep + 1e-9 then
+                    due = last + math.ceil((t - last) / tick - 1e-9) * tick
+                else
+                    due, locked = t + first, t <= arm + 1e-9
+                end
+                stay = true
+            end
+
             -- He can never come back: the zone is armed, he is past every
             -- change, its slow has worn off, and he stands or walks away
             -- from its center, so his distance from it only grows.
@@ -366,39 +457,33 @@ do
             if dx then sp = v * ((by_new or by_old) and slow_f or 1) end
             if sp > 0 and rim < huge and t + rim / sp < t_next then t_next = t + rim / sp end
 
-            local counts = inside and (stack or not in_old)
-            if blur > 0 then
-                -- blurred: the share of each tick's moment, cut to the
-                -- zone's life, that falls in this stretch while he is inside
-                if counts then
-                    local k1 = max(0, math.ceil((t - blur - t0) / tick - 1e-9))
-                    local k2 = min(last, math.floor((t_next + blur - t0) / tick + 1e-9))
-                    for k = k1, k2 do
-                        local tk = t0 + k * tick
-                        local lo, hi = max(tk - blur, arm), min(tk + blur, t_end)
-                        local from, to = max(lo, t), min(hi, t_next)
-                        if to > from then ticks = ticks + (to - from) / (hi - lo) end
+            -- his ticks up to and including the next event: one on the very
+            -- moment he steps out finds him on the rim, and the rim counts
+            -- as inside
+            counted = inside and (stack or not in_old)
+            if inside then
+                while due <= t_next + 1e-9 and due <= t_out + 1e-9 do
+                    if counted then
+                        if blur > 0 then
+                            nmarks = nmarks + 1
+                            marks[nmarks] = due
+                        else
+                            ticks = ticks + 1
+                        end
                     end
+                    last, due = due, due + tick
                 end
-            elseif counts then
-                -- exact: every tick up to and including the next event. A
-                -- tick on the very moment he steps out finds him on the rim,
-                -- and the rim counts as inside.
-                while k_next <= last and t0 + k_next * tick <= t_next + 1e-9 do
-                    ticks, k_next = ticks + 1, k_next + 1
-                end
-            else
-                -- the ticks of this stretch miss him; one on the very moment
-                -- he steps in waits for the next stretch, which counts it
-                while k_next <= last and t0 + k_next * tick < t_next - 1e-9 do k_next = k_next + 1 end
             end
+
             local span = t_next - t
-            if by_new and not by_old then slowed = slowed + span end
+            local in_life = min(t_next, t_end) - t
+            if in_life > 0 and by_new and not by_old then slowed = slowed + in_life end
             if sp > 0 then x, y = x + dx * sp * span, y + dy * sp * span end
             if inside then new_until = t_next + linger end
             if in_old then old_until = t_next + linger end
             t = t_next
         end
+        if stay then close(min(t, t_out), false) end
         return ticks, slowed
     end
 
@@ -718,7 +803,7 @@ do
         score(best.x, best.y, counted, P, R, arm, live, blur, per)
         local plan = { x = best.x, y = best.y, value = best_value, ticks = 0, slow = 0, per = {},
                        purpose = q.purpose, label = best.label, tried = #cand, evals = evals }
-        local per_tick = (R.dps or 0) * (R.tick or 1)
+        local per_tick = (R.dps or 0) * (R.tick or Zone.RULES.tick)
         for i = 1, #counted do
             local idx
             for k = 1, #all do if all[k] == counted[i] then idx = k end end

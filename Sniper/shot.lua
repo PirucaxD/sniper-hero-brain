@@ -45,11 +45,13 @@
 ---  damage other people may deal meanwhile, and no auto attacks are counted:
 ---  the brain does not choose who Sniper attacks, so it cannot plan on them.
 ---
----RULES NOBODY HAS MEASURED YET: THE `facts` ARGUMENT
+---GAME RULES THAT TAKE A MEASUREMENT: THE `facts` ARGUMENT
 ---  Each one is a parameter. Leave it nil while it is unmeasured: `least` then
 ---  takes the reading that removes the least, `most` the reading that removes
 ---  the most, so an unknown widens the range instead of being guessed. Set it
 ---  once a lobby measurement settles it, and the range closes.
+---  Shot.MEASURED holds the ones settled so far, each with its run: pass it
+---  as `facts`, or a copy with more.
 ---
 ---  ks_scope          What Keen Scope multiplies.
 ---                      "base"      Sniper's base damage only
@@ -60,7 +62,7 @@
 ---  talent_in_value   true: the R damage value the game reports already holds
 ---                    the +150 talent. Shot.TalentInValue can settle this at
 ---                    run time when the generated ability data is current.
----  hit_order         "magic_first" or "attack_first".
+---  hit_order         "magic_first" or "attack_first". Measured: magic first.
 ---  barrier_rule      "typed_first": a barrier of the hit's own damage type
 ---                    absorbs before an all-damage barrier. "all_first": the
 ---                    all-damage barrier goes first.
@@ -83,9 +85,10 @@
 ---  says when it did.
 ---
 ---  Two facts on the lobby list do not belong here. What a kill gives back
----  (a refresh, or 0/5/10 s off the cooldown) changes whether a doubtful shot
----  is worth taking, which is the hold rule, not the damage. Shrapnel's tick
----  timing belongs to Sniper/zone.lua.
+---  changes whether a doubtful shot is worth taking, which is the hold rule,
+---  not the damage (measured 16 Dec 2026: a hero kill refreshes R at every
+---  level; the data's 0/5/10 s never showed). Shrapnel's tick timing belongs
+---  to Sniper/zone.lua.
 ---
 ---OTHER ASSUMPTIONS, NOT PARAMETERS (each is a place to look if a measured
 ---shot falls outside the range)
@@ -100,6 +103,13 @@
 ---  [GUESS]   A flat block compares its threshold with the hit after
 ---            resistance, and one hit uses at most one block.
 ---  Liquipedia The instant attack has True Strike, so it never misses.
+---  Measured  The magical hit removes R's damage times his magic multiplier,
+---            rounded up (300 at 0.704 took 212, not 211.2), and Keen Scope
+---            does not touch it. The module does not round, which leaves
+---            `least` under 1 HP low a hit: the safe side.
+---  Measured  The instant attack goes out at impact: Sniper carries
+---            modifier_sniper_assassinate_crit for that one frame. So the
+---            distance, the crit and the procs are the ones at impact.
 ---
 ---  SNAPSHOT (plain numbers; the brain fills it from the game every time)
 ---    r_value     R's damage value for its current level, as the game reports
@@ -173,6 +183,15 @@ do
         barrier_rule     = { "typed_first", "all_first" },
     }
     Shot.READINGS = READINGS
+
+    -- What lobby runs have settled so far, to pass as `facts`. Each entry
+    -- names its run; copy the table to add one.
+    Shot.MEASURED = {
+        -- 16 Dec 2026 Hero Demo run (lobby/2026-12-16-hotfix-run): in every
+        -- shot with two hits the magic part landed first and the attack
+        -- second, in the same frame
+        hit_order = "magic_first",
+    }
     local MONOTONE = { "ks_scope", "ks_steps", "talent_in_value", "attack_crits", "attack_headshots" }
     local TWO_WAY = { "hit_order", "barrier_rule" }
 

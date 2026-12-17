@@ -21,8 +21,10 @@ package.path = "./?.lua;" .. package.path
 
 local pass, fail = 0, 0
 local fails = {}
+local after_each = {}   -- run after every test, failed or not
 local function it(name, fn)
     local ok, err = pcall(fn)
+    for _, f in ipairs(after_each) do f() end
     if ok then pass = pass + 1; print("  pass  " .. name)
     else fail = fail + 1; print("  FAIL  " .. name); fails[#fails + 1] = { name = name, err = err } end
 end
@@ -697,6 +699,49 @@ describe("Sniper/shot - a block with a threshold", function()
     end)
 end)
 
+describe("Sniper/shot - what the lobby has measured", function()
+    it("Shot.MEASURED names real facts and one of their readings each", function()
+        local n = 0
+        for k, v in pairs(Shot.MEASURED) do
+            local opts = Shot.READINGS[k]
+            assert_true(opts ~= nil, "not a fact: " .. tostring(k))
+            local found = false
+            for _, o in ipairs(opts) do found = found or (o == v) end
+            assert_true(found, "not a reading of " .. k .. ": " .. tostring(v))
+            n = n + 1
+        end
+        assert_true(n >= 1, "nothing measured")
+    end)
+
+    it("the hit order measured, a range never wider than with it unknown", function()
+        local r = rng(91)
+        for _ = 1, 60 do
+            local s = random_snapshot(r)
+            local wide = Shot.Assassinate(s, nil)
+            local narrow = Shot.Assassinate(s, Shot.MEASURED)
+            assert_true(narrow.least >= wide.least - 1e-9 and narrow.most <= wide.most + 1e-9,
+                "a measured fact must not widen the range")
+        end
+    end)
+
+    it("the shots of the run: R's magic part as measured, rounded up by the game", function()
+        -- shots.csv: R damage and magic multiplier at launch, the magic hit
+        -- as the target's health fell. The kernel's part is the same
+        -- product before the game rounds it up.
+        local seen = { { 300, 0.704, 212 }, { 300, 0.732, 220 }, { 500, 0.681, 341 },
+                       { 500, 0.699, 350 }, { 400, 0.727, 291 } }
+        for _, c in ipairs(seen) do
+            local s = snap({ r_value = c[1], r_talent = 0, amp = 0, base_min = 0, base_max = 0, bonus = 0,
+                             headshot = { chance = 0, damage = 0 } },
+                           { hp = 5000, hp_max = 5000, magic_mult = c[2], armor_mult = 0 })
+            local res = Shot.Assassinate(s, Shot.MEASURED, { full = true })
+            local magic = res.hits_least[1]
+            assert_eq(magic.name, "assassinate", "the magic part lands first")
+            assert_eq(math.ceil(magic.removed - 1e-9), c[3], string.format("%d x %.3f", c[1], c[2]))
+        end
+    end)
+end)
+
 describe("Sniper/shot - TalentInValue settles one fact at run time", function()
     it("value equals data plus the talent: the talent is already in it", function()
         assert_eq(Shot.TalentInValue(650, 500, 150), true)
@@ -714,6 +759,11 @@ end)
 ---------------------------------------------------------------- zone ---
 
 local Zone = require("Sniper.zone")
+
+-- Some tests move Zone.TURN_AT, a module setting. Every test gets it back
+-- afterwards, so a failure in one cannot leak into the groups after it.
+local TURN_AT = Zone.TURN_AT
+after_each[#after_each + 1] = function() Zone.TURN_AT = TURN_AT end
 
 -- Level 3 Shrapnel, as the rebuild decision's check had it. `o` overrides.
 local function rules(o)
@@ -751,12 +801,22 @@ local function random_question(r)
     return { purpose = purpose, me = me, range = 1800, arm = r(1.5, 1.9), rules = R, targets = targets }
 end
 
-describe("Sniper/zone - the decision doc's check, reproduced", function()
+describe("Sniper/zone - the decision doc's check, with the measured ticks", function()
     -- checks/shrap_sim.py of the rebuild decision (16 Dec 2026) printed this
     -- table: damage ticks / seconds slowed for a hero at 350 speed against
     -- level 3 Shrapnel armed 1.5 s after the order, for four placements and
-    -- five things he can do. The ticks must match exactly. Its clock steps
-    -- 0.01 s and the table shows one decimal, so the slow gets 0.05 s.
+    -- five things he can do. Its clock steps 0.01 s and the table shows one
+    -- decimal, so the slow gets 0.05 s.
+    --
+    -- Two cells moved when the lobby measured how a zone ticks. The check
+    -- ticked on the zone's clock, at 1.5, 2.5, 3.5 ...; the game ticks each
+    -- hero on his own, from the moment he steps in. The hero who stands and
+    -- walks off at arming steps into the zone at 525 at 1.71 s and out at
+    -- 4.93 s: the zone's clock gave him 3 ticks, his own gives 4 (1.71,
+    -- 2.71, 3.71, 4.71). Into the zone at 915 he steps at 2.83 s and out at
+    -- 6.04 s: 3 became 4 there too. Every other cell is a hero inside when
+    -- the zone arms, where the two clocks agree. The table's point stands:
+    -- every placement still wins one column and loses another.
     local R = rules()
     local runner = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
     local stander = { x = 0, y = 0, speed = 350, state = "standing", away = { x = 1, y = 0 } }
@@ -770,8 +830,8 @@ describe("Sniper/zone - the decision doc's check, reproduced", function()
     local rows = {
         { "on his feet", 0, { { 0, 0.0 }, { 11, 10.0 }, { 1, 2.2 }, { 1, 3.0 }, { 2, 3.6 } } },
         { "lead 0.5 s (v6.15.109)", 175, { { 1, 2.4 }, { 11, 10.0 }, { 1, 2.4 }, { 1, 2.4 }, { 3, 4.2 } } },
-        { "lead 1.5 s (today)", 525, { { 2, 3.6 }, { 11, 10.0 }, { 0, 0.0 }, { 0, 0.0 }, { 3, 5.2 } } },
-        { "ahead, he enters at the near edge", 915, { { 4, 5.0 }, { 0, 0.0 }, { 0, 0.0 }, { 0, 0.0 }, { 3, 5.2 } } },
+        { "lead 1.5 s (today)", 525, { { 2, 3.6 }, { 11, 10.0 }, { 0, 0.0 }, { 0, 0.0 }, { 4, 5.2 } } },
+        { "ahead, he enters at the near edge", 915, { { 4, 5.0 }, { 0, 0.0 }, { 0, 0.0 }, { 0, 0.0 }, { 4, 5.2 } } },
     }
     for _, row in ipairs(rows) do
         it(row[1], function()
@@ -785,9 +845,17 @@ describe("Sniper/zone - the decision doc's check, reproduced", function()
 end)
 
 -- The brute force for the walk: a plain clock that steps dt from 0 to the
--- zone's end and asks "inside?" at every step. No events, no early way out.
--- The random cases put arming, the ticks and every change of mind on the
--- step grid, so a tick is looked at on the moment it fires.
+-- zone's last tick and asks "inside?" at every step. No events, no early
+-- way out. Arming and every change of mind sit on the step grid. A hero's
+-- own tick clock starts where he steps in, which is not on the grid, so the
+-- step that finds him in (or out) is halved down to the moment he crossed
+-- the rim: a straight line, since he keeps one speed within a step.
+--
+-- Its slow changes speed only at a step, where the walk changes it at the
+-- very moment, so his path drifts from the walk's by a fraction of a unit.
+-- A tick that falls within a few steps of his stepping out can land on the
+-- other side of it in the two, and nothing else can differ. `edge` reports
+-- how near the closest tick came to such a moment.
 local function clock_walk(cx, cy, h, move, R, arm, live, dt)
     local sh = Zone.SHAPES[move]
     local at = math.huge
@@ -799,50 +867,163 @@ local function clock_walk(cx, cy, h, move, R, arm, live, dt)
     local ax, ay = hx * c - hy * s, hx * s + hy * c
     local x, y = h.x, h.y
     local t_end = arm + R.duration
-    local n = math.floor(t_end / dt + 0.5)
-    local t0 = arm + R.first_tick
-    local ticks, slowed, k_tick = 0, 0, 0
+    local t_out = t_end + (R.tail or Zone.RULES.tail)
+    local tick = R.tick or Zone.RULES.tick
+    local first = R.first_tick or Zone.RULES.first_tick
+    local keep = R.keep
+    if keep == nil then keep = R.linger end
+    local n = math.floor(t_out / dt + 0.5)
+    local ticks, slowed, edge, kept = 0, 0, math.huge, 0
     local new_until, old_until = -math.huge, -math.huge
+    local stay, due, last, left = false, nil, nil, nil
+    local function inzone(qx, qy) return (qx - cx) ^ 2 + (qy - cy) ^ 2 <= R.radius ^ 2 end
+    -- the moment on the step from (ox, oy) at now - dt to (x, y) at now
+    -- where "inside?" changes its answer
+    local function crossing(now, ox, oy)
+        local was = inzone(ox, oy)
+        local lo, hi = 0, 1
+        for _ = 1, 60 do
+            local m = (lo + hi) / 2
+            if inzone(ox + (x - ox) * m, oy + (y - oy) * m) == was then lo = m else hi = m end
+        end
+        return now - dt + dt * (lo + hi) / 2
+    end
+    -- Settle his ticks up to `upto` on the step that ends at `now`. Each
+    -- one asks the live zones at its own moment and spot, so stacking is
+    -- judged where the tick lands, not at the step. A zone's start and end
+    -- go with the stretch before them, as in the walk: (from, to].
+    local function settle(upto, now, ox, oy)
+        while due <= upto + 1e-9 and due <= t_out + 1e-9 do
+            local m = math.min(1, math.max(0, (due - (now - dt)) / dt))
+            local px, py = ox + (x - ox) * m, oy + (y - oy) * m
+            local in_old = false
+            for _, z in ipairs(live or {}) do
+                if due > z.from + 1e-9 and due <= z.to + 1e-9 then
+                    local d = math.sqrt((px - z.x) ^ 2 + (py - z.y) ^ 2)
+                    if d <= z.r then in_old = true end
+                    edge = math.min(edge, math.abs(d - z.r) / math.max(1, h.speed))
+                end
+            end
+            if R.stack or not in_old then ticks = ticks + 1 end
+            last, due = due, due + tick
+        end
+    end
+    local ox, oy = x, y
     for k = 0, n do
         local now = k * dt
-        local after = now >= at - dt / 2
-        local walks, dx, dy = sh[1], hx, hy
-        if after then walks, dx, dy = sh[2], ax, ay end
-        local inside = now >= arm - dt / 2 and (x - cx) ^ 2 + (y - cy) ^ 2 <= R.radius ^ 2
+        local armed = now >= arm - dt / 2
+        local inside = armed and inzone(x, y)
         local in_old = false
         for _, z in ipairs(live or {}) do
             if now >= z.from - dt / 2 and now <= z.to + dt / 2 and (x - z.x) ^ 2 + (y - z.y) ^ 2 <= z.r ^ 2 then
                 in_old = true
             end
         end
+        if stay and not inside then
+            local e = crossing(now, ox, oy)
+            settle(e, now, ox, oy)
+            edge = math.min(edge, math.abs(due - e), math.abs((last or -math.huge) - e))
+            stay, left = false, e
+        end
+        if inside and not stay then
+            local from = now
+            if now > arm + dt / 2 then from = crossing(now, ox, oy) end
+            if last then edge = math.min(edge, math.abs(from - left - keep)) end
+            if last and from - left <= keep + 1e-9 then
+                due = last + math.ceil((from - last) / tick - 1e-9) * tick
+                kept = kept + 1
+            else
+                due = from + first
+            end
+            stay = true
+        end
+        if stay then settle(now, now, ox, oy) end
+        if k == n then
+            if stay then edge = math.min(edge, math.abs(due - t_out), math.abs((last or -math.huge) - t_out)) end
+            break
+        end
         if inside then new_until = now + R.linger end
         if in_old then old_until = now + R.linger end
-        local tk = t0 + k_tick * R.tick
-        if tk <= t_end + dt / 2 and math.abs(now - tk) < dt / 2 then
-            if inside and (R.stack or not in_old) then ticks = ticks + 1 end
-            k_tick = k_tick + 1
-        end
-        if k == n then break end
         local by_new, by_old = now < new_until, now < old_until
-        if by_new and not by_old then slowed = slowed + dt end
+        if by_new and not by_old and now < t_end - dt / 2 then slowed = slowed + dt end
+        ox, oy = x, y
+        local after = now >= at - dt / 2
+        local walks, dx, dy = sh[1], hx, hy
+        if after then walks, dx, dy = sh[2], ax, ay end
         if walks then
             local sp = h.speed * ((by_new or by_old) and (1 - R.slow / 100) or 1)
             x, y = x + dx * sp * dt, y + dy * sp * dt
         end
     end
-    return ticks, slowed
+    return ticks, slowed, edge, kept
 end
+
+describe("Sniper/zone - the lobby's ticks, reproduced", function()
+    -- The 16 Dec 2026 Hero Demo run (lobby/2026-12-16-hotfix-run,
+    -- zone_hits.csv): level 3 Shrapnel, armed 1.2 s after the cast. Ticks
+    -- landed a frame or two after these times; the walk counts them.
+    local arm = 1.2
+
+    it("on the spot from arming: 11 ticks, at arming and every second to arming + 10", function()
+        -- Slark, within 34 units of the center: 1.267 s, 2.267 s ... 11.267 s
+        -- after the cast
+        local h = { x = 0, y = 0, speed = 300, state = "standing", away = { x = 1, y = 0 } }
+        assert_eq(Zone.Deliver(0, 0, h, rules(), arm, { move = "still" }), 11)
+    end)
+
+    it("a hero who walks into a live zone is hit as he steps in, and the zone ticks past its 10 s", function()
+        -- Slark came back into a zone 8.17 s after it armed and took ticks at
+        -- 8.17, 9.17 and 10.17 s: the last one 0.17 s past arming + 10.
+        local h = { x = -(450 + 350 * (arm + 8.167)), y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
+        assert_eq(Zone.Deliver(0, 0, h, rules(), arm, { move = "on" }), 3, "with the measured tail")
+        assert_eq(Zone.Deliver(0, 0, h, rules({ tail = 0 }), arm, { move = "on" }), 2, "the zone ending at 10 s would lose one")
+    end)
+
+    it("a hero who leaves and comes back seconds later is hit as he steps back in", function()
+        -- Lion took ticks at arming and 1 s later, left, and came back 3.5
+        -- to 4.5 s later: his next tick came the moment he stepped in, off
+        -- the zone's beat. Here: a runner inside at arming steps out at 1.31 s,
+        -- turns back at 4 s and steps in again at 6.29 s, then out at
+        -- 9.51 s. His own clock: 1.2, then 6.29, 7.29, 8.29, 9.29: 5 ticks.
+        -- A clock kept by the zone gives 1.2, 7.2, 8.2, 9.2: 4.
+        Zone.TURN_AT = 4.0
+        local h = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
+        local a = Zone.Deliver(0, 0, h, rules(), arm, { move = "back" })
+        local b = Zone.Deliver(0, 0, h, rules({ keep = 0 }), arm, { move = "back" })
+        assert_eq(a, 5, "5 s away: a new clock whatever keep says")
+        assert_eq(b, 5, "keep 0")
+    end)
+
+    it("back within `keep` of stepping out, his old beat goes on (not measured yet)", function()
+        -- The same runner turning back at 1.6 s steps in again at 1.89 s,
+        -- 0.59 s after leaving. With his old clock (keep = linger, 2 s) the
+        -- next tick waits for 2.2 s: 1.2, 2.2, 3.2, 4.2, and he is out at
+        -- 5.11 s. Ticking on entry (keep 0): 1.2, 1.89, 2.89, 3.89, 4.89.
+        Zone.TURN_AT = 1.6
+        local h = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
+        local a = Zone.Deliver(0, 0, h, rules(), arm, { move = "back" })
+        local b = Zone.Deliver(0, 0, h, rules({ keep = 0 }), arm, { move = "back" })
+        assert_eq(a, 4, "keep = linger")
+        assert_eq(b, 5, "keep 0")
+    end)
+end)
 
 describe("Sniper/zone - the walk is exact", function()
     it("matches a 2 ms clock on 70 random zones, every way of moving", function()
+        -- Half the heroes start far out, so some step in late in the zone's
+        -- life, and the change of mind moves past arming, so some step out
+        -- and back in: the two places the clock rules (tail, keep) show.
         local r = rng(31)
-        local runs, worst = 0, 0
+        local runs, worst, coin = 0, 0, 0
         for _ = 1, 70 do
             local R = rules({ radius = ({ 400, 425, 450, 475 })[math.floor(r(1, 5))] })
             if r() < 0.3 then R.tick = 0.5 end
             if r() < 0.2 then R.first_tick = 0.25 end
             if r() < 0.3 then R.stack = true end
-            local h = random_hero(r, 400)
+            if r() < 0.3 then R.keep = 0 end
+            if r() < 0.3 then R.tail = 0 end
+            Zone.TURN_AT = snap_to(r(0.5, 6), 0.01)
+            local h = random_hero(r, (r() < 0.5) and 400 or 1400)
             local live
             if r() < 0.4 then
                 live = {}
@@ -856,14 +1037,57 @@ describe("Sniper/zone - the walk is exact", function()
             local cx, cy = r(-700, 700), r(-700, 700)
             for _, m in ipairs(Zone.MOVES[h.state]) do
                 local a, b = Zone.Deliver(cx, cy, h, R, arm, { move = m[1], live = live })
-                local a2, b2 = clock_walk(cx, cy, h, m[1], R, arm, live, 0.002)
+                local a2, b2, edge = clock_walk(cx, cy, h, m[1], R, arm, live, 0.002)
                 runs = runs + 1
-                assert_eq(a, a2, "ticks, " .. h.state .. " " .. m[1])
+                if a ~= a2 then
+                    -- only a tick within a few steps of his stepping out may differ
+                    assert_true(math.abs(a - a2) == 1 and edge < 0.01, string.format(
+                        "ticks, %s %s: walk %d, clock %d, nearest tick %.4f s from a crossing",
+                        h.state, m[1], a, a2, edge))
+                    coin = coin + 1
+                end
                 worst = math.max(worst, math.abs(b - b2))
             end
         end
+        print(string.format("        %d runs, %d ticks on a knife edge, slow off by %.4f s at worst", runs, coin, worst))
         assert_true(runs > 250, "too few runs")
+        assert_true(coin <= 3, coin .. " knife edges is more than drift explains")
         assert_true(worst <= 0.01, string.format("seconds slowed off by %.4f", worst))
+    end)
+
+    it("matches the clock when he steps out and back in, whatever keep says", function()
+        -- Runners cross the zone they are in when it arms, step out, and
+        -- turn up to 2.5 s later, so they come back after short and long
+        -- absences.
+        local r = rng(57)
+        local runs, kept, coin = 0, 0, 0
+        for _ = 1, 120 do
+            local R = rules()
+            local kv = math.floor(r(1, 5))
+            R.keep = (kv == 1 and 0) or (kv == 2 and 0.7) or (kv == 3 and 3) or nil
+            if r() < 0.3 then R.tick = 0.5 end
+            local arm = snap_to(r(1.2, 2.0), 0.01)
+            local sp, a = r(250, 450), r(0, 2 * math.pi)
+            local d = r(-350, 350)                     -- along his way from the center at arming
+            local h = { x = (d - sp * arm) * math.cos(a), y = (d - sp * arm) * math.sin(a),
+                        vx = sp * math.cos(a), vy = sp * math.sin(a), speed = sp, state = "moving" }
+            local out = arm + (R.radius - d) / (sp * (1 - R.slow / 100))   -- about when he steps out
+            Zone.TURN_AT = snap_to(out + r(0, 2.5), 0.01)
+            local cx, cy = r(-60, 60), r(-60, 60)
+            for _, move in ipairs({ "back", "left", "right" }) do
+                local t1 = Zone.Deliver(cx, cy, h, R, arm, { move = move })
+                local t2, _, edge, k = clock_walk(cx, cy, h, move, R, arm, nil, 0.002)
+                runs, kept = runs + 1, kept + k
+                if t1 ~= t2 then
+                    assert_true(math.abs(t1 - t2) == 1 and edge < 0.01, string.format(
+                        "%s: walk %d, clock %d, nearest tick %.4f s from a crossing", move, t1, t2, edge))
+                    coin = coin + 1
+                end
+            end
+        end
+        print(string.format("        %d runs, %d came back on their old beat, %d knife edges", runs, kept, coin))
+        assert_true(kept >= 20, "too few short absences to test keep")
+        assert_true(coin <= 3, coin .. " knife edges is more than drift explains")
     end)
 
     it("a hero who stays inside the whole life takes every tick, blurred or not", function()
@@ -890,6 +1114,28 @@ describe("Sniper/zone - the walk is exact", function()
         end
         assert_true(jumps >= 2, "the exact count should jump along the path")
         assert_true(biggest < 0.05, string.format("blurred value moved %.3f in one unit", biggest))
+    end)
+
+    it("blur slides as a late entrant's beat crosses the zone's end", function()
+        -- A runner walks into a wide zone late and is still in it when the
+        -- zone ends. Each unit the zone slides moves his beats by 1/350 s,
+        -- and over 350 units his last beat crosses the zone's last moment
+        -- (arming + 10.2 s). The exact count drops by one there. Blurred, a
+        -- beat just past the end counts by its share like one just before
+        -- it, so the value slides across instead of dropping half a tick.
+        local h = { x = 0, y = 0, vx = 350, vy = 0, speed = 350, state = "moving" }
+        local R = rules({ radius = 2000, tail = 0.2 })
+        local jumps, biggest = 0, 0
+        local prev_e, prev_b
+        for cx = 4870, 5220 do
+            local e = Zone.Deliver(cx, 0, h, R, 1.5, { move = "on" })
+            local b = Zone.Deliver(cx, 0, h, R, 1.5, { move = "on", blur = 0.15 })
+            if prev_e and e ~= prev_e then jumps = jumps + 1 end
+            if prev_b then biggest = math.max(biggest, math.abs(b - prev_b)) end
+            prev_e, prev_b = e, b
+        end
+        assert_eq(jumps, 1, "the exact count should drop once, from 4 to 3")
+        assert_true(biggest < 0.02, string.format("blurred value moved %.3f in one unit", biggest))
     end)
 
     it("a live zone blocks the new one's ticks until stacking is measured", function()
