@@ -10,7 +10,7 @@
 --
 --   starter   | decision=fire|idle | archetype=r|dr|chip | ready_r | r_kill
 --             | r_safe | r_need | r_range | r_leak | r_block | r_danger
---             | force | eff_hp | r_dmg
+--             | ta_left | force | eff_hp | r_dmg
 --   teamfight | decision=... | archetype=tf_r|dr|tf_q|tf_e|tf_focus
 --             | ready_r | r_alone | r_range | r_block | r_danger
 --
@@ -33,6 +33,11 @@
 -- push), until an r_aim_hold combo=dr takes it back. Every r_aim_hold line
 -- is counted by combo and read. A build that does not log a gate leaves it
 -- open.
+--
+-- From v6.15.304 r_need=n also holds R while Take Aim's buff is up and its
+-- autos should kill a hero beyond Sniper's own range before the buff ends.
+-- ta_left is the buff's time left, "-" when it is down, so an r_need hold
+-- with a number there is counted apart, as one made with the buff up.
 --
 -- For each evaluation where R was not picked, the report names the first
 -- gate that failed in that order and also counts the evaluations where one
@@ -70,7 +75,8 @@ local STARTER_GATES = {
     { key = "ready_r", bad = "n", label = "R not ready (cooldown, mana or level)" },
     { key = "r_kill",  bad = "n", label = "R alone does not kill (with the buffer)", force_skips = true },
     { key = "r_safe",  bad = "n", label = "unsafe: magic immune, or an escape item ready", force_skips = true },
-    { key = "r_need",  bad = "n", label = "autos expected to finish first", force_skips = true },
+    { key = "r_need",  bad = "n", label = "autos expected to finish first", force_skips = true,
+      buff_label = "autos expected to finish first, Take Aim's buff up" },
     { key = "r_range", bad = "n", label = "target inside the minimum range", force_skips = true },
     { key = "r_leak",  bad = "y", label = "target will leave cast range during the aim" },
     -- Logged after the force key has had its say: force skips the soft
@@ -102,7 +108,10 @@ local function closed_label(kv, g)
         if v == g.open then return nil end
         return g.label .. ": " .. v
     end
-    if v == g.bad then return g.label end
+    if v == g.bad then
+        if g.buff_label and (kv.ta_left or ""):match("^%d") then return g.buff_label end
+        return g.label
+    end
     return nil
 end
 
@@ -409,13 +418,19 @@ local SAMPLE = {
     "[INFO] [Sniper] teamfight | decision=fire | archetype=dr | target=pa | ready_r=y | r_alone=n"
         .. " | r_range=y",
     "[DEBUG] [Sniper] r_aim_hold | combo=dr | target=pa | why=reach:pa | gap=310 | push=0.20",
+    -- v6.15.304 lines: r_need holds with Take Aim's buff up and down.
+    "[INFO] [Sniper] combo_classify | enemies=1 | mode=starter",
+    "[DEBUG] [Sniper] starter | decision=idle | target=axe | ready_r=y | r_kill=y | r_safe=y"
+        .. " | r_need=n | r_range=y | r_leak=n | r_block=- | r_danger=- | ta_left=2.4 | eff_hp=300 | r_dmg=520",
+    "[DEBUG] [Sniper] starter | decision=idle | target=axe | ready_r=y | r_kill=y | r_safe=y"
+        .. " | r_need=n | r_range=y | r_leak=n | r_block=- | r_danger=- | ta_left=- | eff_hp=300 | r_dmg=520",
 }
 
 local function self_test()
     local R = new_report(100)
     for _, l in ipairs(SAMPLE) do add_line(R, l) end
     local checks = {
-        { "starter evaluations", R.starter.evals, 13 },
+        { "starter evaluations", R.starter.evals, 15 },
         { "starter without a target", R.starter.no_target, 1 },
         { "starter R picked", R.starter.r, 3 },
         { "first gate: not a kill", R.starter.first["R alone does not kill (with the buffer)"], 2 },
@@ -432,7 +447,7 @@ local function self_test()
         { "r_block closes the last starter gate", R.starter.first["target blocks R: linkens"], 1 },
         { "r_block alone", R.starter.only["target blocks R: linkens"], 1 },
         { "a blocked dr is not R", R.starter.first["dr fired without R, target blocks R: backoff"], 1 },
-        { "holds", #R.holds, 7 },
+        { "holds", #R.holds, 8 },
         { "hold 1 saw R", R.holds[1].r, true },
         { "hold 2 did not", R.holds[2].r, false },
         { "hold 4 saw R through the open dr", R.holds[4].r, true },
@@ -454,7 +469,10 @@ local function self_test()
         { "a dr's r_danger is not its gate", R.holds[6].r, true },
         { "a teamfight dr held by the aim test", R.tf.first["dr fired without R, aim not safe: reach:pa"], 1 },
         { "hold 7 saw no R", R.holds[7].r, false },
-        { "other heroes ignored", R.sniper, 36 },
+        { "an r_need hold with Take Aim's buff up",
+          R.starter.first["autos expected to finish first, Take Aim's buff up"], 1 },
+        { "an r_need hold with the buff down", R.starter.first["autos expected to finish first"], 1 },
+        { "other heroes ignored", R.sniper, 39 },
     }
     local fails = 0
     for _, c in ipairs(checks) do
