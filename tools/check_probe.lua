@@ -224,6 +224,8 @@ NPC = {
     GetArmorDamageMultiplier = function() return 0.74 end,
     GetHealthRegen = function() return 4.5 end,
     GetCastRangeBonus = function() return 0 end,
+    GetAttackRange = function(u) return u.atk_range or 550 end,
+    GetAttackRangeBonus = function(u) return u.atk_bonus or 0 end,
     IsVisible = function(u) return u.dormant ~= true end,
 }
 
@@ -268,7 +270,9 @@ local R = new_ability("sniper_assassinate", { level = 3, cd = 0, cp = 2, range =
     specials = { damage = 500, bonus_potency = 50, cooldown_reduction_on_kill = 10, attack_factor = 0 } })
 local Q = new_ability("sniper_shrapnel", { level = 4, charges = 3, cp = 0.3,
     specials = { radius = 475, damage_delay = 1.2, shrapnel_damage = 75, duration = 10 } })
-local E = new_ability("sniper_take_aim", { level = 4 })
+-- Take Aim at level 3; the mock's range bonus holds its passive (320).
+local E = new_ability("sniper_take_aim", { level = 3,
+    specials = { passive_attack_range_bonus = 320, active_attack_range_bonus = 225 } })
 local E_STOP = new_ability("sniper_take_aim_stop", { hidden = true })
 local KEEN = new_ability("sniper_keen_scope", { specials = { bonus_damage_for_range = 2.75,
                                                              bonus_damage_distance = 100 } })
@@ -282,6 +286,7 @@ local me = new_unit({ name = "npc_dota_hero_sniper", hero = true, team = 2, pos 
                   sniper_take_aim_stop = E_STOP, sniper_keen_scope = KEEN, sniper_headshot = HS,
                   special_bonus_unique_sniper_1 = TALENT },
     items = { [0] = PIKE, [1] = SATANIC } })
+me.atk_bonus = 320
 local ally = new_unit({ name = "npc_dota_hero_crystal_maiden", hero = true, team = 2, pos = V(-600, 0) })
 local enemy = new_unit({ name = "npc_dota_hero_axe", hero = true, team = 3, pos = V(2000, 0), hp = 900 })
 local far_enemy = new_unit({ name = "npc_dota_hero_pudge", hero = true, team = 3, pos = V(0, 2400) })
@@ -378,8 +383,10 @@ tick(1)
 l = since_mark()
 expect(l, "boot: threat catalog counts from the synced lib", "probe_boot", "threat_rows=238",
     "threat_counter=264", "hr=on", "ow=?", "menu=y")
-expect(l, "boot: the brain's log verbosity", "probe_boot", "verbosity=0", "ver=2")
+expect(l, "boot: the brain's log verbosity", "probe_boot", "verbosity=0", "ver=3")
 expect(l, "boot: Take Aim stop at load", "probe_take_aim", "why=load", "stop=y", "hidden=y")
+expect(l, "boot: his range and Take Aim's range values", "probe_take_aim", "why=load", "e_lvl=3", "rng=550",
+    "rng_bonus=320", "kv_passive=320", "kv_active=225")
 
 -- Verbosity: a line for each change, read once a second, none while it holds.
 brain_verbosity.v = 3
@@ -612,6 +619,21 @@ expect(l, "spot: an enemy's", "probe_proj", "kind=loc", "src=tusk", "spd=900", "
 
 -- Take Aim (Q-17) and Assassinate at range (Q-19)
 
+-- A new level of Take Aim raises its passive range: one line, read once in
+-- half a second, and none while the level holds.
+since_mark()
+E.level = 4
+E.specials.passive_attack_range_bonus, E.specials.active_attack_range_bonus = 400, 300
+me.atk_bonus = 400
+tick(20)
+l = since_mark()
+expect(l, "take aim: a new level", "probe_take_aim", "why=level", "e_lvl=4", "rng=550", "rng_bonus=400",
+    "kv_passive=400", "kv_active=300")
+tick(20)
+l = since_mark()
+check("take aim: one line for one new level", #find(l, "probe_take_aim") == 0,
+    #find(l, "probe_take_aim") .. " more")
+
 -- The passive range bonus comes when the skill is learned and stays; only
 -- the _bonus modifier means Take Aim is running.
 since_mark()
@@ -624,11 +646,13 @@ local ta = new_mod("modifier_sniper_take_aim_bonus")
 me.mods[#me.mods + 1] = ta
 E_STOP.hidden = false
 me.ms = 105
+me.atk_bonus = 700
 cb.OnModifierCreate(me, ta)
 tick(2)
 table.remove(me.mods)
 E_STOP.hidden = true
 me.ms = 300
+me.atk_bonus = 400
 cb.OnModifierDestroy(me, ta)
 tick(2)
 -- R aimed at the enemy, who runs out to 3,300 behind a magic barrier; the
@@ -651,6 +675,9 @@ l = since_mark()
 expect(l, "take aim: on, stop shown, slowed", "probe_take_aim", "why=on", "hidden=n", "ms=105",
     "ta_mods=modifier_sniper_take_aim,modifier_sniper_take_aim_bonus")
 expect(l, "take aim: off", "probe_take_aim", "why=off", "hidden=y", "ms=300")
+expect(l, "take aim: the range with the buff", "probe_take_aim", "why=on", "rng=550", "rng_bonus=700",
+    "kv_active=300")
+expect(l, "take aim: the range after it", "probe_take_aim", "why=off", "rng=550", "rng_bonus=400")
 expect(l, "R: aim starts", "probe_r_cast", "ev=start", "n=1", "tgt=axe", "src=brain", "range=3000")
 expect(l, "R: aim ends past 3,000 and fires", "probe_r_cast", "ev=end", "n=1", "launched=y", "aim=2.00",
     "d0=2022", "d_end=3320")

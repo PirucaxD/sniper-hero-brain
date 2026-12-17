@@ -31,8 +31,9 @@
 --                     flies takes to land
 --   turn       Q-15   time from a move order to facing the spot
 --   abilities  Q-13 Q-17 Q-19   each Assassinate aim from start to end; Take
---                     Aim's stop ability and his speed with it on; the speed
---                     of his own projectiles (the grenade)
+--                     Aim's stop ability and his speed with it on; his attack
+--                     range as the API gives it, with Take Aim's range values;
+--                     the speed of his own projectiles (the grenade)
 --   shot       v7     each Assassinate: what the shot model needs to predict
 --                     it, each hit, and the cooldown after a kill
 --   zone       v7     each Shrapnel: what the game creates for it, and when
@@ -51,7 +52,7 @@
 -- environment table explicitly: UCZone's parser refuses the whole file.
 
 local LOG = Logger("SniperProbe")
-local VERSION = "2"
+local VERSION = "3"
 
 local HERO = "npc_dota_hero_sniper"
 local AB = {
@@ -108,7 +109,7 @@ local P = {
     r_ab = nil, q_ab = nil, ab_next = 0,
     r_order = nil, r_cast = nil, r_cast_n = 0, r_launch_t = nil,
     add_seen = false,
-    ta = { active = false, hidden = nil, next = 0 },
+    ta = { active = false, hidden = nil, next = 0, e_lvl = nil, lvl_next = 0 },
     shot = nil, shot_n = 0,
     q_order = nil, q_charges = nil, zones = {}, zone_n = 0, zone_hp = {},
     zone_ents = {}, zone_particles = {},
@@ -1026,17 +1027,30 @@ end
 -- ability's flags and his move speed (does the stop end the slow?) are
 -- logged at load, whenever Take Aim starts or ends on him, and while it
 -- runs each time the hidden flag flips.
+--
+-- The same line carries his attack range as the API gives it, base and
+-- bonus, next to Take Aim's two range values from its data. Whether the
+-- bonus holds the passive's range is read across a change of Take Aim's
+-- level, which gets a line of its own; whether it holds the active's range
+-- is read across why=on and why=off. The brain's range math leans on both
+-- answers.
 
 local function take_aim_report(why)
     local me = P.me
     local stop = my_ability(AB.E_STOP)
+    local e = my_ability(AB.E)
     local hidden = stop and call(Ability.IsHidden, stop)
-    P.ta.hidden = hidden
+    local e_lvl = e and call(Ability.GetLevel, e) or nil
+    P.ta.hidden, P.ta.e_lvl = hidden, e_lvl
     plog("probe_take_aim", "why", why, "stop", yn(stop ~= nil),
         "lvl", stop and call(Ability.GetLevel, stop) or nil, "hidden", stop and yn(hidden) or nil,
         "activated", stop and yn(call(Ability.IsActivated, stop)) or nil,
         "castable", stop and yn(call(Ability.IsCastable, stop, call(NPC.GetMana, me) or 0)) or nil,
         "ms", f0(call(NPC.GetMoveSpeed, me)),
+        "e_lvl", e_lvl,
+        "rng", f0(call(NPC.GetAttackRange, me)), "rng_bonus", f0(call(NPC.GetAttackRangeBonus, me)),
+        "kv_passive", e and f0(special(e, "passive_attack_range_bonus")) or nil,
+        "kv_active", e and f0(special(e, "active_attack_range_bonus")) or nil,
         "ta_mods", mod_names(me, function(n) return n:find("take_aim", 1, true) ~= nil end, 4))
 end
 
@@ -1049,6 +1063,14 @@ local function take_aim_tick(t)
             ta.active = active
             take_aim_report(active and "on" or "off")
         end
+    end
+    -- Learning or leveling Take Aim changes its passive range: a line with
+    -- the new level, read against the line before it.
+    if t >= ta.lvl_next then
+        ta.lvl_next = t + 0.5
+        local e = my_ability(AB.E)
+        local lvl = e and call(Ability.GetLevel, e) or nil
+        if lvl ~= ta.e_lvl then take_aim_report("level") end
     end
     if ta.active and t >= ta.next then
         ta.next = t + 0.2

@@ -203,13 +203,14 @@ branch, and the brain's Log verbosity (Brain > Diagnostics) at 3. Pick Sniper
 and wait until the game clock runs. A probe_boot without verbosity=3 means
 the brain writes few or none of the lines most runs read: set the slider
 before going on. probe_verbosity lines show each change during the session.
-A probe_boot without ver=2 is an older copy of the probe: version 1 took
-Take Aim's passive modifier for Take Aim running.
+A probe_boot without ver=3 is an older copy of the probe: version 1 took
+Take Aim's passive modifier for Take Aim running, and version 2 does not log
+the attack range Q-17 reads.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_loaded", show = 1 },
             { kind = "has_event", event = "probe_boot", kv = { "threat_rows=238", "threat_counter=264" }, show = 1 },
-            { kind = "has_event", event = "probe_boot", kv = { "ver=2" } },
+            { kind = "has_event", event = "probe_boot", kv = { "ver=3" } },
             { kind = "has_event", event = "probe_boot", kv = { "verbosity=3" } },
             { kind = "count", event = "probe_verbosity", show = 6 },
             { kind = "no_event", event = "probe_error" },
@@ -470,14 +471,23 @@ probe_cast line.
 
     q17_take_aim_stop = {
         setup = [[
-Cast Take Aim, then press its stop ability while it runs. The same lines give
+Cast Take Aim, then press its stop ability while it runs. Before that, with
+no attack range item, learn or level Take Aim once. The same lines give
 Take Aim's slow on him: ms= with why=on against why=off. Probe version 1 said
 why=on when the skill was learned (its passive modifier) and never why=off;
 version 2 follows the active modifier only.
+From version 3 they also carry his attack range as the API gives it (rng=,
+rng_bonus=) and Take Aim's two range values from its data (kv_passive=,
+kv_active=). rng_bonus at why=on against why=off says whether the API's
+range holds the active's bonus, which v6.15.303's stable range subtracts. Its
+change on the why=level line, against the line before, says whether it holds
+the passive's, which take_aim_attack_range leaves unsettled.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_take_aim", kv = { "why=on" }, show = 4 },
             { kind = "has_event", event = "probe_take_aim", kv = { "why=off" } },
+            { kind = "has_event", event = "probe_take_aim", kv = { "why=on", "rng_bonus=" } },
+            { kind = "has_event", event = "probe_take_aim", kv = { "why=level", "rng_bonus=" }, show = 4 },
             { kind = "count", event = "probe_order", kv = { "sniper_take_aim_stop" }, show = 2 },
         },
     },
@@ -572,8 +582,8 @@ target about 3,000 away, so Take Aim (3 s) runs out while the bullet flies
 (2 s aim, 1.2 s flight). Three times or more. Headshot's slow at impact on
 every shot, with Take Aim already off, means the launch decides the Headshot;
 at its normal 40% chance, three in a row would happen about one time in 16.
-Needs probe version 2 (ver=2 on probe_boot): version 1 took Take Aim's
-passive modifier for the active one and marked every shot take_aim=y.
+Needs probe version 2 or later (ver= on probe_boot): version 1 took Take
+Aim's passive modifier for the active one and marked every shot take_aim=y.
 ]],
         asserts = {
             { kind = "has_event", event = "probe_shot", kv = { "ev=launch", "take_aim=y" }, min_count = 3,
