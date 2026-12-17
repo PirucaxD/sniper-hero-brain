@@ -346,6 +346,9 @@ threat_unrecognized for a mark from 296 on is a mark name the brain lacks.
         setup = [[
 Pudge throws Meat Hook at Sniper in plain sight, then along his line from
 beyond hook range. Neither brain line may appear: then he does not see it.
+From v6.15.305 the brain also reads gestures, so if the hook reaches the
+client as one (probe_gesture unit=pudge), anim_gap_close_on_me can show for
+it where 304 showed none.
 ]],
         asserts = {
             { kind = "has_any", events = { { event = "probe_gesture", kv = { "unit=pudge" } },
@@ -711,6 +714,44 @@ both in log order.
                 { event = "layer2_save" },
                 { event = "save_outcome", kv = { "snowball" } },
                 { event = "tusk_snowball_cleared" },
+            } },
+        },
+    },
+
+    pounce_leash = {
+        setup = [[
+An enemy Slark Pounces onto Sniper from within 820 and the leash holds him.
+While it holds, Force Staff himself; on later Pounces, Pike on Slark, then
+a Blink Dagger away, once each. probe_mod_me shows the leash
+(modifier_slark_pounce_leash: dur= at create, since= at destroy), and
+probe_cast the item (fired=, and moved=, his distance 0.35 s after the cast
+point). A destroy right after the item, well before dur= ran out, means the
+move broke the leash; moved= says how far he got. A save after the leash is
+worth building only if it does. From v6.15.305 the Pounce reaches the brain
+as a gesture: anim_gap_close_on_me ability=slark_pounce and a save
+(layer2_save intent=gap_close_slark_pounce); up to 304 nothing. The leash
+itself still draws only threat_unrecognized.
+]],
+        asserts = {
+            { kind = "has_event", event = "probe_mod_me", kv = { "ev=create", "mod=modifier_slark_pounce_leash" },
+              show = 4 },
+            { kind = "count", event = "probe_mod_me", kv = { "ev=destroy", "mod=modifier_slark_pounce_leash" },
+              show = 4 },
+            { kind = "count", event = "probe_cast", kv = { "ab=item_force_staff" }, show = 3 },
+            { kind = "count", event = "probe_cast", kv = { "ab=item_hurricane_pike" }, show = 3 },
+            { kind = "count", event = "probe_cast", kv = { "ab=item_blink" }, show = 3 },
+            -- v6.15.305 and later
+            { kind = "count", event = "anim_gap_close_on_me", kv = { "ability=slark_pounce" }, show = 3 },
+            { kind = "count", event = "layer2_save", kv = { "intent=gap_close_slark_pounce" }, show = 3 },
+            { kind = "count", event = "threat_unrecognized", kv = { "slark_pounce_leash" }, show = 2 },
+            { kind = "timeline", show = 80, events = {
+                { event = "probe_gesture", kv = { "unit=slark" } },
+                { event = "probe_anim", kv = { "unit=slark" } },
+                { event = "probe_mod_me", kv = { "pounce" } },
+                { event = "probe_cast", kv = { "ab=item_" } },
+                { event = "anim_gap_close_on_me", kv = { "slark_pounce" } },
+                { event = "layer2_save" },
+                { event = "threat_unrecognized", kv = { "pounce" } },
             } },
         },
     },
